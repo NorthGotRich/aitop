@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from agenthealth.live import Live
 
 from . import config
+from . import limits as LM
 from . import layout as L
 from . import render as R
 from .agents import AgentDetector
@@ -37,6 +38,7 @@ OPTIONS = {
     "layout": [("layout", "Preset"), ("split", "Left width"),
                *[(f"show:{b}", f"Show {L.BOX_NAMES[b].lower()}") for b in L.BOXES], ("reset", "Reset layout")],
     "agents": [("metered_first", "First section"), ("session_order", "Session order"), ("sort", "Process sort")],
+    "accounts": [("limits_refresh", "Limits refresh")],  # + one "acct:<provider>" row per provider (option_items)
 }
 SYMBOLS = ("braille", "block", "tty")
 OPTION_HELP = {
@@ -48,8 +50,10 @@ OPTION_HELP = {
                 "(and transparency).",
     "graph_symbol": "braille: 2x4 dots per cell, the most detail. block: solid half-block bars. "
                     "tty: plain ASCII levels for fonts without these symbols.",
-    "interval_ms": "System and process sampling interval, 100 to 10000 ms. Type digits then Enter, or use "
-                   "the arrows. Lower values update faster and cost more CPU. Sensors (2 s), journals and "
+    "limits_refresh": "How often connected providers are asked for live plan limits, 5 to 300 s. New local usage "
+                      "for a provider also triggers a re-read (at most every 5 s). Errors back off automatically.",
+    "interval_ms": "System and process sampling interval, 50 to 10000 ms. Type digits then Enter, or use "
+                   "the arrows. Lower values update faster and cost more CPU. Sensors (1 s), journals and "
                    "cloud polling run independently.",
     "ascii": "Replace all box drawing, meters and graphs with ASCII. Use when the terminal font cannot show "
              "Unicode symbols.",
@@ -66,11 +70,13 @@ OPTION_HELP = {
     "reset": "Restore the balanced preset, every panel, equal columns and automatic CPU height.",
     "metered_first": "Order of the Agents panel: local processes first, or metered sessions (token pace and "
                      "spend) first.",
-    "session_order": "Sort metered sessions by most recent activity, five-minute token pace, or known spend in "
-                     "the trailing hour.",
+    "session_order": "Sort metered sessions by most recent activity, five-minute token pace, or known spend "
+                     "today.",
     "sort": "Rank processes by CPU or by resident memory. A process using several cores can exceed 100% CPU.",
 }
-BUCKET_COLOR = {"claude": 209, "codex": 75, "cursor": 141}
+BUCKET_COLOR = {"claude": 209, "codex": 75, "cursor": 141, "copilot": 114, "openrouter": 99}
+MODE_LABEL = {"off": "off", "app": "app login", "token": "pasted token"}
+REFRESH_STEPS = (5, 10, 15, 20, 30, 45, 60, 120, 300)
 
 
 def fmt_dur(sec: float) -> str:
@@ -83,7 +89,8 @@ def fmt_dur(sec: float) -> str:
     return f"{m // 1440}d{m % 1440 // 60}h"
 
 
-SENSOR_SEC = 2.0
+SENSOR_SEC = 1.0  # one SMC + IOKit sample costs ~5 ms
+INTERVAL_MIN = 50
 HELP = [
     ("Keys", ""),
     ("m   o   < >", "menu · options · change refresh by 100 ms"),
@@ -94,7 +101,7 @@ HELP = [
     ("Tab", "overview: switch selection between processes and agents"),
     ("l", "cycle layouts; Studio puts system charts beside the lists"),
     ("[ ]   { }   0", "adjust left width, CPU height, reset layout"),
-    ("- +", "decrease/increase system sampling interval by 100 ms"),
+    ("- +", "faster/slower sampling (50 ms steps below 0.5 s, down to 50 ms)"),
     ("a", "switch between Unicode and plain ASCII"),
     ("s", "sort processes by CPU or resident memory"),
     ("/  Esc", "filter names, tools, models and IDs · clear filter"),
@@ -121,7 +128,7 @@ class SensorThread:
         self.health = ()
         self.classifier = Live()
         self.latest: SensorSnapshot | None = None
-        self.history: deque[SensorSnapshot] = deque(maxlen=150)
+        self.history: deque[SensorSnapshot] = deque(maxlen=300)  # five minutes at SENSOR_SEC
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._run, name="sensors", daemon=True)
 
@@ -174,6 +181,13 @@ class State:
     hidden: set = field(default_factory=set)  # panels switched off in Options › layout
     opt_cat: str = "general"
     opt_off: int = 0
+    limits_refresh: int = 15
+    accounts: dict = field(default_factory=dict)  # provider -> "app" | "token"; absent = off
+    providers: list = field(default_factory=list)  # [(name, label, can reuse app login)] from the Monitor
+    prompt: str = ""  # provider whose token is being pasted
+    prompt_buf: str = ""
+    notice: str = ""
+    poll_request: str = ""
 
 
 class Monitor:
@@ -185,6 +199,9 @@ class Monitor:
         self.sensors = SensorThread()
         self.usage = UsageService(tokenwatch)
         self.cloud = CloudMonitor(offline=offline)
+        self.limits = LM.LimitsService(providers=[cls() for cls in LM.BUILTIN] + LM.custom_providers(config.path()))
+        self.limits_applied = None
+        self.bucket_seen: dict[str, int] = {}
         self.offline = offline
         self.brand = cpu_brand().replace("Apple ", "")
         self.model = sysctl("hw.model")
@@ -203,8 +220,21 @@ class Monitor:
         self.sensors.start()
         self.usage.start()
         self.cloud.start()
+        if not self.offline:
+            self.limits.start()
+
+    def apply_accounts(self, st: "State") -> None:
+        """Push Options › accounts to the limits poller when it changed; serve one "refresh now" request."""
+        want = (tuple(sorted(st.accounts.items())), st.limits_refresh)
+        if want != self.limits_applied:
+            self.limits.configure(dict(st.accounts), st.limits_refresh)
+            self.limits_applied = want
+        if st.poll_request:
+            self.limits.poll_now(st.poll_request)
+            st.poll_request = ""
 
     def close(self) -> None:
+        self.limits.close()
         self.cloud.stop.set()
         self.usage.stop.set()
         self.sensors.stop.set()
@@ -232,6 +262,11 @@ class Monitor:
             hist[key] = d
         self.agent_hist = hist
         self.sys = snap
+        for bucket, burn in (self.usage.snapshot.buckets or {}).items():  # new local usage: limits moved
+            seen = burn.today.tokens
+            if seen > self.bucket_seen.get(bucket, seen):
+                self.limits.nudge(bucket)
+            self.bucket_seen[bucket] = seen
 
 
 # ====================================================================== drawing helpers
@@ -285,6 +320,7 @@ class Painter:
         self.sens = mon.sensors.latest
         self.usage: UsageSnapshot = mon.usage.snapshot
         self.cloud = mon.cloud.snapshot()
+        self.live = mon.limits.snapshot()
         self.height = cv.h - 2  # toolbar and command strip
         # Host histories share a fixed-size ring, padded with unknowns at startup.
         # Use a common time origin so CPU, GPU and I/O stay aligned.
@@ -411,7 +447,7 @@ class Painter:
             label = f"[{n}{cat}]" if active else f" {n}{cat} "
             col = self.button(y + 1, col, label, ("tab", cat), R.TITLE if active else R.DIM, active) + 2
         cv.put(y + 2, x + 1, "─" * (w - 2), R.BORDER)
-        items = OPTIONS[st.opt_cat]
+        items = option_items(st)
         st.menu_row = max(0, min(st.menu_row, len(items) - 1))
         lw = 32 if w >= 70 else w - 2
         visible = max(1, (h - 5) // 2)
@@ -445,19 +481,75 @@ class Painter:
                 cv.put(row, x + lw + 1, "│", R.BORDER)
             px, pw = x + lw + 3, w - lw - 5
             cv.put(y + 3, px, items[st.menu_row][1], R.CYAN, True)
-            for i, line in enumerate(textwrap.wrap(OPTION_HELP[key.split(":")[0]], pw)[: h - 9]):
-                cv.put(y + 5 + i, px, line, R.MAIN)
+            text = self.account_help(key[5:]) if key.startswith("acct:") else OPTION_HELP[key.split(":")[0]]
+            hy = y + 5
+            for para in text.split("\n"):
+                for line in textwrap.wrap(para, pw) or [""]:
+                    if hy < y + h - 2:
+                        cv.put(hy, px, line, R.MAIN)
+                    hy += 1
             if key == "theme":  # live preview of the theme's ramps
                 for i, g in enumerate(("cpu", "mem", "down", "tok", "temp")):
                     meter(cv, y + h - 8 + i, px, pw, 1, g)
             elif key == "interval_ms":
                 cv.put(y + h - 4, px, f"≈ {1000 / st.interval_ms:.1f} samples per second", R.GREEN)
-        tag(cv, y + h - 1, x + 2, "Tab/1-4 category  ↑↓ select  ←→ change  Esc close", fg=R.DIM)
+        hint = ("Enter paste token  ←→ source  d forget  r refresh  Esc close" if key.startswith("acct:")
+                else f"Tab/1-{len(OPTIONS)} category  ↑↓ select  ←→ change  Esc close")
+        tag(cv, y + h - 1, x + 2, clip(hint, w - 4), fg=R.DIM)
+        if st.notice:
+            tag(cv, y + h - 1, x + w - 4 - cells(st.notice), st.notice, fg=R.GREEN, bold=True)
+        if st.prompt:
+            self.token_prompt(x, y, w, h)
+
+    def account_help(self, name: str) -> str:
+        p = next((p for p in self.m.limits.providers if p.name == name), None)
+        if p is None:
+            return ""
+        rd = self.live.get(name)
+        lines = [f"Live plan limits from {p.endpoint}"]
+        if self.m.offline:
+            lines.append("Disabled: agenttop was started with --offline.")
+        if p.app_hint:
+            lines.append(f"app login: reuses your {p.app_hint}; read-only, never refreshed or rewritten.")
+        lines.append(f"pasted token: {p.token_hint}. Stored in the macOS Keychain (service \"agenttop\").")
+        if rd and rd.status == "live":
+            lines.append(f"Status: live, {fmt_age(self.now - rd.fetched_at)} ago"
+                         + (f" · plan {rd.plan}" if rd.plan else "") + f" · {len(rd.windows)} windows")
+        elif rd and rd.status in ("error", "stale"):
+            lines.append(f"Status: {rd.status} · {rd.error}")
+        elif rd and rd.status == "connecting":
+            lines.append("Status: connecting…")
+        return "\n".join(lines)
+
+    def token_prompt(self, x: int, y: int, w: int, h: int) -> None:
+        cv, st = self.cv, self.s
+        p = next((p for p in self.m.limits.providers if p.name == st.prompt), None)
+        pw = min(w - 6, 70)
+        px, py = x + (w - pw) // 2, y + h // 2 - 3
+        for row in range(py, py + 7):
+            cv.put(row, px, " " * pw)
+        box(cv, py, px, pw, 7, f"{p.label if p else st.prompt} token", color=R.AMBER)
+        cv.put(py + 1, px + 2, clip(p.token_hint if p else "", pw - 4), R.DIM)
+        n = len(st.prompt_buf)
+        masked = ("•" * min(n, pw - 18)) + (f"  {n} chars" if n else "")
+        cv.put(py + 3, px + 2, "> ", R.HOTKEY, True)
+        cv.put(py + 3, px + 4, clip(masked, pw - 6) + "_", R.MAIN)
+        cv.put(py + 5, px + 2, clip("paste, then Enter saves to Keychain · Esc cancels", pw - 4), R.DIM)
 
     def option_value(self, key: str) -> str:
         st = self.s
         if key.startswith("show:"):
             return "False" if key[5:] in st.hidden else "True"
+        if key == "limits_refresh":
+            return f"{st.limits_refresh} s"
+        if key.startswith("acct:"):
+            mode = st.accounts.get(key[5:], "off")
+            rd = self.live.get(key[5:])
+            if mode == "off" or rd is None:
+                return MODE_LABEL[mode]
+            state = {"live": f"live {fmt_age(self.now - rd.fetched_at)}" if rd.fetched_at else "live",
+                     "stale": "stale", "error": "error", "connecting": "connecting…"}.get(rd.status, rd.status)
+            return f"{MODE_LABEL[mode]} · {state}"
         if key == "interval_ms":
             return f"{st.interval_entry}_" if st.interval_entry else str(st.interval_ms)
         if key == "auto_scale":
@@ -528,6 +620,7 @@ class Painter:
             "proc": lambda bx, by, bw, bh: self.procs_box(by, bx, bw, bh),
             "agents": lambda bx, by, bw, bh: self.agents_box(by, bx, bw, bh),
             "fans": lambda bx, by, bw, bh: self.fans_box(by, bx, bw, bh),
+            "limits": lambda bx, by, bw, bh: self.limits_panel(by, bx, bw, bh),
         }
         placed = L.plan(st.layout, w, h, st.hidden, st.split, cpu_h)
         shown = {b for b, *_ in placed}
@@ -635,6 +728,7 @@ class Painter:
                     ("fresh/min", fmt_tok(s.m5.fresh / 5)),
                     ("cache reads", f"{cache:.0%} of 5m tokens" if cache is not None else "—"),
                     ("last hour", f"{fmt_tok(s.h1.tokens)} tokens · {self._usd(s.h1)}"),
+                    ("today", f"{fmt_tok(s.today.tokens)} tokens · {self._usd(s.today)} · {s.today.events} events"),
                     ("1h reported", fmt_usd(s.h1.reported_usd) if s.h1.reported_usd else "—"),
                     ("1h events", str(s.h1.events)),
                     ("unpriced", f"{s.h1.unpriced_share:.1%} of 1h tokens"),
@@ -785,40 +879,133 @@ class Painter:
             cv.put(yy, ix - 1, "─" * (iw + 2), R.FAINT)
             cv.put(yy, ix, " plan limits ", R.DIM)
             yy += 1
-        name_w, label_w = 7, min(18, max(6, iw // 4))
-        tail_w = 18
-        bar_w = iw - name_w - label_w - tail_w - 2
+        self._draw_limits(yy, ix, iw, end)
+
+    def _limit_groups(self) -> list:
+        """[(provider, head, head color, [(label, pct, resets_at, projected, detail)], notes)]: live readings for
+        connected providers, else what the local logs and caches last recorded."""
+        live, u = self.live, self.usage
+        local: dict[str, list] = {}
         for r in u.limits:
+            local.setdefault(r.provider, []).append((r.label, r.used_pct, r.resets_at, r.projected_pct, ""))
+        local_notes = dict(u.limit_notes)
+        names = [n for n, _, _ in self.s.providers] or list(live)
+        names += [n for n in list(local) + list(local_notes) if n not in names]
+        groups = []
+        for name in names:
+            rd = live.get(name)
+            if rd and rd.status in ("live", "stale") and (rd.windows or rd.notes):
+                age = fmt_age(self.now - rd.fetched_at) if rd.fetched_at else ""
+                head = ("live " if rd.status == "live" else "stale ") + age + (f" · {rd.plan}" if rd.plan else "")
+                if rd.status == "stale":
+                    head += f" · {rd.error}"
+                rows = [(w.label, w.used_pct, w.resets_at, w.projected(self.now), w.detail) for w in rd.windows]
+                groups.append((name, head, R.GREEN if rd.status == "live" else R.AMBER, rows, rd.notes))
+            elif rd and rd.status in ("error", "connecting"):
+                head = "connecting…" if rd.status == "connecting" else rd.error
+                if name in local and rd.status == "error":
+                    head += " · showing local logs"
+                groups.append((name, head, R.RED if rd.status == "error" else R.DIM, local.get(name, []), ()))
+            elif name in local:
+                groups.append((name, "local logs", R.DIM, local[name], ()))
+            elif name in local_notes:
+                groups.append((name, local_notes[name], R.DIM, [], ()))
+        return groups
+
+    def _draw_limits(self, yy: int, ix: int, iw: int, end: int) -> int:
+        groups = self._limit_groups()
+        need = sum(1 + len(rows) for _, _, _, rows, _ in groups)
+        if not groups:
+            if yy < end:
+                cv = self.cv
+                cv.put(yy, ix, clip("no limit data · o → accounts to connect providers", iw), R.DIM)
+            return yy + 1
+        if need > end - yy:  # one line per provider: windows inline
+            return self._draw_limits_inline(groups, yy, ix, iw, end)
+        cv = self.cv
+        label_w = min(16, max(8, iw // 4))
+        tail_w = 15
+        for name, head, color, rows, notes in groups:
             if yy >= end:
                 break
-            color = BUCKET_COLOR.get(r.provider, R.MAIN)
-            cv.put(yy, ix, r.provider, color, True)
-            cv.put(yy, ix + name_w, clip(r.label, label_w - 1), R.MAIN)
-            bx = ix + name_w + label_w
-            if r.used_pct is None:
-                cv.put(yy, bx, clip("reset since last reading", iw - name_w - label_w), R.DIM)
+            label = self._provider_label(name)
+            cv.put(yy, ix, label, BUCKET_COLOR.get(name, R.TITLE), True)
+            extra = " · ".join(notes)
+            right = head + (f" · {extra}" if extra and cells(head) + cells(extra) + cells(label) + 5 < iw else "")
+            cv.put(yy, ix + iw - min(cells(right), iw - cells(label) - 1), clip(right, iw - cells(label) - 1), color)
+            yy += 1
+            bar_w = iw - 2 - label_w - 5 - tail_w
+            for lab, pct, resets, proj, detail in rows:
+                if yy >= end:
+                    break
+                cv.put(yy, ix + 2, clip(lab, label_w - 1), R.MAIN)
+                bx = ix + 2 + label_w
+                if pct is None:
+                    cv.put(yy, bx, clip("reset since last reading", iw - 2 - label_w), R.DIM)
+                    yy += 1
+                    continue
+                if bar_w >= 4:
+                    meter(cv, yy, bx, bar_w, min(1.0, pct / 100), "temp")
+                    bx += bar_w + 1
+                cv.put(yy, bx, f"{pct:3.0f}%", R.grad("temp", min(1.0, pct / 100)), True)
+                tail = (f"→{proj:.0f}% " if proj is not None else "") + (fmt_dur(resets - self.now) if resets else "")
+                if not tail and detail:
+                    tail = detail
+                cv.put(yy, ix + iw - cells(clip(tail, tail_w)), clip(tail, tail_w),
+                       R.RED if (proj or 0) >= 100 else R.DIM)
                 yy += 1
-                continue
-            pct = r.used_pct / 100
-            if bar_w >= 4:
-                meter(cv, yy, bx, bar_w, pct, "temp")
-                bx += bar_w + 1
-            cv.put(yy, bx, f"{r.used_pct:3.0f}%", R.grad("temp", pct), True)
-            tail = ""
-            if r.projected_pct is not None:
-                tail += f"→{r.projected_pct:.0f}% "
-            if r.resets_at:
-                tail += fmt_dur(r.resets_at - self.now)
-            cv.put(yy, ix + iw - cells(tail), tail, R.RED if (r.projected_pct or 0) >= 100 else R.DIM)
-            yy += 1
-        for prov, status in u.limit_notes:
+        return yy
+
+    def _draw_limits_inline(self, groups, yy: int, ix: int, iw: int, end: int) -> int:
+        cv = self.cv
+        for name, head, color, rows, _ in groups:
             if yy >= end:
                 break
-            cv.put(yy, ix, prov, BUCKET_COLOR.get(prov, R.MAIN), True)
-            cv.put(yy, ix + name_w, clip(status, iw - name_w), R.DIM)
+            label = self._provider_label(name)[:8]
+            cv.put(yy, ix, label, BUCKET_COLOR.get(name, R.TITLE), True)
+            xx = ix + 9
+            bars = iw >= 56
+            pieces = []
+            for lab, pct, *_ in rows:
+                if pct is None:
+                    continue
+                short = lab.split(" (")[0].replace("-hour", "h").replace("-day", "d")
+                short = short.replace("cycle ", "").replace("month ", "").replace("extra usage", "extra")
+                short = short.replace("premium interactions", "premium")[:9]
+                pieces.append((short, pct))
+            # Narrow: keep the fullest windows (the ones about to bite), in their original order.
+            room, fit = iw - 9, []
+            for short, pct in sorted(pieces, key=lambda p: -p[1]):
+                need = cells(short) + (10 if bars else 6)
+                if need <= room:
+                    fit.append((short, pct))
+                    room -= need + 1
+            for short, pct in [p for p in pieces if p in fit]:
+                frac = min(1.0, pct / 100)
+                cv.put(yy, xx, short, R.DIM)
+                xx += cells(short) + 1
+                if bars:
+                    meter(cv, yy, xx, 4, frac, "temp")
+                    xx += 4
+                cv.put(yy, xx, f"{pct:3.0f}%", R.grad("temp", frac), True)
+                xx += 5
+            if not rows or xx == ix + 9:
+                cv.put(yy, xx, clip(head, ix + iw - xx), color)
+            elif color != R.GREEN and xx + 2 < ix + iw:
+                cv.put(yy, xx, clip(head.split(" · ")[0], ix + iw - xx), color)
             yy += 1
-        if not u.limits and not u.limit_notes and yy < end:
-            cv.put(yy, ix, "no limit data", R.DIM)
+        return yy
+
+    def _provider_label(self, name: str) -> str:
+        return next((label for n, label, _ in self.s.providers if n == name), name).split(" ")[-1].lower() \
+            if not name.startswith("custom:") else name[7:]
+
+    def limits_panel(self, y: int, x: int, w: int, h: int) -> None:
+        """Overview panel: every provider's plan windows, live when connected (Options › accounts)."""
+        live = sum(1 for r in self.live.values() if r.status == "live")
+        right = f"{live} live" if live else "local · o → accounts"
+        box(self.cv, y, x, w, h, "Limits", right=right, title_color=R.GREEN)
+        self._draw_limits(y + 1, x + 2, w - 4, y + h - 1)
 
     def _pace_rows(self, yy: int, ix: int, iw: int, end: int) -> int:
         """Daily pace from the 30-day history scan: averages, month-to-date with a linear projection, and a
@@ -1445,11 +1632,11 @@ class Painter:
             if proj and proj[1] is not None:
                 txt += f" → {fmt_usd(proj[1])}"
             extra.append((3, txt, R.AMBER))
-        lim = [r for r in u.limits if r.used_pct is not None]
+        lim = [(name, lab, pct) for name, _, _, rows, _ in self._limit_groups()
+               for lab, pct, *_ in rows if pct is not None]
         if lim:
-            txt = " · ".join(f"{r.provider} {r.label.split(' (')[0]} {r.used_pct:.0f}%" for r in lim)
-            hot = max(r.used_pct for r in lim) / 100
-            extra.append((6, "limits " + txt, R.grad("temp", hot)))
+            txt = " · ".join(f"{name} {lab.split(' (')[0]} {pct:.0f}%" for name, lab, pct in lim)
+            extra.append((6, "limits " + txt, R.grad("temp", max(p for *_, p in lim) / 100)))
         items = ([("row", r) for r in rows] + [("ext", e) for e in extra] + [("sep", None)]
                  + [("prov", p) for p in prov] + [("foot", foot)])
         prio = {"row": lambda r: r[0], "sep": lambda _: 5, "prov": lambda p: p[0], "foot": lambda _: 4,
@@ -1607,6 +1794,37 @@ class Painter:
         clients = [a for a in agents if a.role == "client"]
         services = [a for a in agents if a.role == "service"]
         tree_cpu = sum(a.tree_cpu or 0 for a in clients)
+        sessions = [s for s in u.sessions if _matches(st, s.bucket, s.source, s.model, s.key)]
+        if st.session_order == "Pace":
+            sessions.sort(key=lambda s: s.m5.tokens, reverse=True)
+        elif st.session_order == "Spend":
+            sessions.sort(key=lambda s: (s.today.any_priced, s.today.known_usd), reverse=True)
+        quiet_cloud = [s for s in self.cloud if s.status not in ("live", "stale") and not s.jobs]
+        full = (4 + len(agents) + 1 + len(self.cloud) + sum(len(s.jobs) for s in self.cloud) + 2 + len(sessions))
+        # Unfocused and short on rows: fold services, unconfigured cloud sources and sessions idle for an hour
+        # into one summary line each so all three groups stay on screen. Focus (Tab) shows everything.
+        tight = full > h - 2 and st.focus != "agents"
+        idle = [s for s in sessions if not s.h1.tokens] if tight else []
+        hidden_clients = []
+        n_clients, n_today = len(clients), len(sessions)
+        if tight:
+            sessions = [s for s in sessions if s.h1.tokens]
+            # Share the rows: headers (local, columns, cloud, metered, columns) + summary lines, then clients
+            # (busiest first) and active sessions split what is left so neither group disappears.
+            jobs = sum(len(s.jobs) for s in self.cloud)
+            if 5 + jobs + 3 + 1 > h - 2:  # no room for the "+N earlier today" line
+                idle = []
+            fixed = 5 + (1 if idle else 0) + jobs
+            room = max(2, h - 2 - fixed)
+            client_room = room - min(len(sessions) or 1, max(1, room // 2))
+            if services or len(clients) > client_room:
+                client_room -= 1  # the "+N more" summary line
+            cap = max(0, client_room)
+            if cap < len(clients):
+                ranked = sorted(clients, key=lambda a: -(a.tree_cpu or 0))
+                keep = {id(a) for a in ranked[:cap]}
+                hidden_clients = [a for a in clients if id(a) not in keep]
+                clients = [a for a in clients if id(a) in keep]
 
         def header(text, color, right=""):
             right = clip(right, max(0, iw - cells(text) - 2))
@@ -1618,7 +1836,7 @@ class Painter:
                     cv.put(yy, ix + iw - cells(right), right, R.DIM)
             return d
 
-        lines.append((None, header("local", R.CYAN, f"{len(clients)} clients · {len(services)} services · {tree_cpu:.0f}% tree")))
+        lines.append((None, header("local", R.CYAN, f"{n_clients} clients · {len(services)} services · {tree_cpu:.0f}% tree")))
         tool_w = 14 if iw >= 60 else 11
         show_spark = iw >= 58
         show_rss = iw >= 52
@@ -1669,14 +1887,25 @@ class Painter:
                 xx += 7
             cv.put(yy, xx, "state", R.TITLE, True, ix + iw - xx)
         lines.append((None, colhead))
-        for a in clients + services:
+        for a in clients + (services if not tight else []):
             lines.append((("agent", a.pid, a.create), agent_row(a)))
+        if hidden_clients or (tight and services):
+            folded = hidden_clients + (services if tight else [])
+            cpu = sum(a.tree_cpu or 0 for a in folded)
+            names = ", ".join(sorted({a.tool for a in folded}))
+            more = f"{'+' if clients else ''}{len(folded)} {'more' if clients else 'agents'} · {cpu:.0f}% tree · {names}"
+            lines.append((None, lambda yy, t=more: cv.put(yy, ix, clip(t, iw), R.DIM)))
         if not agents:
             lines.append((None, lambda yy: cv.put(yy, ix + 1, "no local agent processes" + (" match" if st.filter else ""), R.DIM)))
         # cloud
         live_jobs = sum(len(s.jobs) for s in self.cloud if s.status == "live")
-        lines.append((None, header("cloud", R.CYAN, f"{live_jobs} remote jobs")))
+        right = f"{live_jobs} remote jobs"
+        if tight and quiet_cloud:
+            right += " · " + ", ".join(f"{s.provider} {s.status}" for s in quiet_cloud)
+        lines.append((None, header("cloud", R.CYAN, right)))
         for src in self.cloud:
+            if tight and src in quiet_cloud:
+                continue
             def src_line(yy, src=src):
                 cv.put(yy, ix, ljust(src.provider, 8), R.MAIN, True)
                 txt = src.status
@@ -1704,27 +1933,20 @@ class Painter:
                 lines.append(((j.provider, j.id), job_line))
         # Metering is journal evidence, never inferred from process names.
         local_end = len(lines)
-        sessions = [s for s in u.sessions if _matches(st, s.bucket, s.source, s.model, s.key)]
-        if st.session_order == "Pace":
-            sessions.sort(key=lambda s: s.m5.tokens, reverse=True)
-        elif st.session_order == "Spend":
-            sessions.sort(key=lambda s: (s.h1.any_priced, s.h1.known_usd), reverse=True)
-        lines.append((None, header("metered", R.AMBER, "5m pace · 1h value · * partial")))
+        active = sum(1 for s in sessions if s.m5.tokens)
+        lines.append((None, header("metered", R.AMBER,
+                                   f"{active} active · {n_today} today · token value, * partial")))
         if u.status == "unavailable":
             lines.append((None, lambda yy: cv.put(yy, ix + 1, clip(u.reason, iw - 2), R.RED)))
-        elif not sessions:
-            msg = "indexing journals…" if u.status == "indexing" else "no matching sessions in the last hour"
+        elif not sessions and not idle:
+            msg = "indexing journals…" if u.status == "indexing" else "no matching sessions today"
             lines.append((None, lambda yy: cv.put(yy, ix + 1, msg, R.DIM, maxw=iw - 2)))
         else:
             cols = [("source", 7), ("key", 6), ("tok/min", 8), ("$/hr", 9)]
-            if iw >= 45:
-                cols.append(("1h $", 9))
-            if iw >= 51:
-                cols.append(("age", 5))
-            if iw >= 61:
-                cols.append(("1h tok", 8))
-            if iw >= 73:
-                cols.append(("fresh/min", 9))
+            for name, width, min_w in (("today $", 9, 45), ("age", 5, 51), ("1h $", 9, 61), ("fresh/min", 9, 71),
+                                       ("today tok", 9, 81), ("1h tok", 8, 91)):
+                if iw >= min_w:
+                    cols.append((name, width))
             remain = iw - sum(width + 1 for _, width in cols)
             if remain >= 6:
                 cols.append(("model", remain))
@@ -1735,23 +1957,30 @@ class Painter:
                     "source": s.source, "key": s.key, "tok/min": fmt_tok(s.m5.tokens / 5),
                     "$/hr": self._rate(s.m5), "1h $": self._usd(s.h1), "age": fmt_age(self.now - s.last),
                     "1h tok": fmt_tok(s.h1.tokens), "fresh/min": fmt_tok(s.m5.fresh / 5), "model": sanitize(s.model),
+                    "today $": self._usd(s.today), "today tok": fmt_tok(s.today.tokens),
                 }
+                quiet = s is not None and not s.h1.tokens
                 for name, width in cols:
                     value = values.get(name, name)
                     align = ljust if name in ("source", "key", "model") else rjust
-                    color = R.TITLE if s is None else R.MAIN
+                    color = R.TITLE if s is None else R.DIM if quiet else R.MAIN
                     if s and name == "source":
                         color = BUCKET_COLOR.get(s.bucket, R.MAIN)
                     elif s and name == "tok/min":
                         color = R.AMBER if s.m5.tokens else R.DIM
-                    elif s and name in ("1h $", "$/hr"):
-                        color = R.DIM if value == "—" else R.AMBER if "*" in value else R.GREEN
+                    elif s and name in ("1h $", "$/hr", "today $"):
+                        color = R.DIM if value == "—" or quiet else R.AMBER if "*" in value else R.GREEN
                     cv.put(yy, xx, align(value, width), color, s is None)
                     xx += width + 1
 
             lines.append((None, session_line))
             for s in sessions:
                 lines.append((("sess", s.bucket, s.source, s.key), lambda yy, s=s: session_line(yy, s)))
+            if idle:
+                spent = sum(s.today.known_usd for s in idle)
+                txt = f"+{len(idle)} earlier today · {fmt_tok(sum(s.today.tokens for s in idle))} tok"
+                txt += f" · {fmt_usd(spent)}" if spent else ""
+                lines.append((None, lambda yy, t=txt: cv.put(yy, ix, clip(t + " · Tab shows all", iw), R.DIM)))
         if st.metered_first:
             lines = lines[local_end:] + lines[:local_end]
         visible = h - 2
@@ -1893,10 +2122,35 @@ def _cycle(items, current, step):
     return items[(items.index(current) + step) % len(items)]
 
 
+def option_items(st: State) -> list:
+    if st.opt_cat == "accounts":
+        return OPTIONS["accounts"] + [(f"acct:{name}", label) for name, label, _ in st.providers]
+    return OPTIONS[st.opt_cat]
+
+
+def _interval_step(ms: int, step: int) -> int:
+    """50 ms steps below 500 ms, 100 ms to 2 s, then 500 ms."""
+    if step > 0:
+        size = 50 if ms < 500 else 100 if ms < 2000 else 500
+        return min(10000, (ms // size + 1) * size)
+    size = 50 if ms <= 500 else 100 if ms <= 2000 else 500
+    return max(INTERVAL_MIN, (ms - 1) // size * size)
+
+
 def _change(st: State, key: str, step: int) -> None:
     """Apply one option change (from the Options dialog, a hotkey or a click)."""
     if key == "interval_ms":
-        st.interval_ms = max(100, min(10000, st.interval_ms + step * 100))
+        st.interval_ms = _interval_step(st.interval_ms, step)
+    elif key == "limits_refresh":
+        steps = REFRESH_STEPS
+        i = min(range(len(steps)), key=lambda k: abs(steps[k] - st.limits_refresh))
+        st.limits_refresh = steps[max(0, min(len(steps) - 1, i + step))]
+    elif key.startswith("acct:"):
+        name = key[5:]
+        app = next((a for n, _, a in st.providers if n == name), False)
+        modes = ["off", *(["app"] if app else []), "token"]
+        mode = _cycle(modes, st.accounts.get(name, "off") if st.accounts.get(name) in modes else "off", step)
+        st.accounts = {k: v for k, v in st.accounts.items() if k != name} | ({name: mode} if mode != "off" else {})
     elif key == "auto_scale":
         st.auto_scale = not st.auto_scale
     elif key == "theme":
@@ -1934,9 +2188,46 @@ def _change(st: State, key: str, step: int) -> None:
         st.sort = "rss" if st.sort == "cpu" else "cpu"
 
 
+def _prompt_key(st: State, key) -> None:
+    """Token entry: printable characters append, Enter stores in the Keychain, Esc cancels."""
+    if key == 27:
+        st.prompt, st.prompt_buf = "", ""
+    elif key in (curses.KEY_BACKSPACE, 127, 8):
+        st.prompt_buf = st.prompt_buf[:-1]
+    elif key in (10, 13, curses.KEY_ENTER):
+        secret = st.prompt_buf.strip()
+        if secret and LM.keychain_set(st.prompt, secret):
+            st.accounts = {**st.accounts, st.prompt: "token"}
+            st.poll_request, st.notice = st.prompt, " token saved "
+        elif secret:
+            st.notice = " Keychain refused the token "
+        st.prompt, st.prompt_buf = "", ""
+    elif isinstance(key, str) and key.isprintable():
+        st.prompt_buf = (st.prompt_buf + key)[:8192]
+
+
 def _menu_key(st: State, key) -> None:
-    items = OPTIONS[st.opt_cat]
+    st.notice = ""
+    if st.prompt:
+        _prompt_key(st, key)
+        return
+    items = option_items(st)
+    st.menu_row = max(0, min(st.menu_row, len(items) - 1))
     name = items[st.menu_row][0]
+    if name.startswith("acct:"):
+        provider = name[5:]
+        if key in (10, 13, curses.KEY_ENTER):
+            st.prompt, st.prompt_buf = provider, ""
+            return
+        if key in ("d", curses.KEY_DC, curses.KEY_BACKSPACE, 127):
+            LM.keychain_delete(provider)
+            if st.accounts.get(provider) == "token":
+                st.accounts = {k: v for k, v in st.accounts.items() if k != provider}
+            st.notice = " token removed "
+            return
+        if key == "r":
+            st.poll_request = provider
+            return
     if name == "interval_ms":
         if isinstance(key, str) and key in "0123456789":
             st.interval_entry = (st.interval_entry + key)[:5]
@@ -1945,7 +2236,7 @@ def _menu_key(st: State, key) -> None:
             st.interval_entry = st.interval_entry[:-1]
             return
         if st.interval_entry and key in (10, 13, curses.KEY_ENTER):
-            st.interval_ms = max(100, min(10000, int(st.interval_entry)))
+            st.interval_ms = max(INTERVAL_MIN, min(10000, int(st.interval_entry)))
             st.interval_entry = ""
             return
     st.interval_entry = ""
@@ -1990,7 +2281,7 @@ def _click(st: State, x: int, y: int) -> bool:
         else:
             st.menu_row = value
             if kind == "change":
-                _change(st, OPTIONS[st.opt_cat][value][0], args[0])
+                _change(st, option_items(st)[value][0], args[0])
         return True
     return True
 
@@ -2155,7 +2446,11 @@ def run(stdscr, mon: Monitor) -> None:
         state.layout = "balanced"
     if state.graph_symbol not in SYMBOLS:
         state.graph_symbol = "braille"
-    state.interval_ms = max(100, min(10000, state.interval_ms))
+    state.interval_ms = max(INTERVAL_MIN, min(10000, state.interval_ms))
+    state.limits_refresh = max(5, min(300, state.limits_refresh))
+    state.providers = [(p.name, p.label, bool(p.app_hint)) for p in mon.limits.providers]
+    known = {p.name for p in mon.limits.providers}
+    state.accounts = {k: v for k, v in state.accounts.items() if k in known and v in ("app", "token")}
     saved = config.snapshot(state)
     next_tick = time.monotonic()
     while True:
@@ -2167,6 +2462,7 @@ def run(stdscr, mon: Monitor) -> None:
             if next_tick <= now:  # skip missed ticks instead of bursting
                 next_tick = now + interval
         h, w = stdscr.getmaxyx()
+        mon.apply_accounts(state)
         R.apply_theme(state.theme)
         R.GRAPH_SYMBOL = state.graph_symbol
         scr.theme_bg = (state.theme_bg or R.FORCE_BG) and R.BG != -1
