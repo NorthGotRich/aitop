@@ -1,0 +1,18 @@
+[project]
+name = "agenttop"
+version = "0.1.0"
+description = "Terminal system, AI agent and token burn monitor for macOS"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "psutil>=7.1,<8",
+    "wcwidth>=0.2",
+    "watchfiles>=1,<2",
+]
+
+[project.scripts]
+agenttop = "agenttop.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.9,<0.13"]
+build-backend = "uv_build"

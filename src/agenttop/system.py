@@ -1,0 +1,251 @@
+"""Host and process sampling with psutil; no subprocess per frame."""
+from __future__ import annotations
+
+import os
+import re
+import socket
+import subprocess
+import time
+from collections import deque
+from dataclasses import dataclass, field
+
+import psutil
+
+HISTORY = 300  # 5 min at 1 Hz: enough samples to fill a full-width braille graph
+SPARK = 16
+PROC_ATTRS = ["pid", "ppid", "name", "create_time", "cpu_times", "memory_info", "status", "num_threads", "uids"]
+NET_SCOPE = re.compile(r"^en\d+$")  # physical/Wi-Fi links; utun/bridge/awdl tunnels would double count
+DATA_VOLUME = "/System/Volumes/Data"  # APFS user data; "/" is the small sealed system snapshot
+
+
+def active_links() -> set[str]:
+    """en* interfaces that are up and hold a routable address (idle Thunderbolt ports have none)."""
+    stats = psutil.net_if_stats()
+    out = set()
+    for name, addrs in psutil.net_if_addrs().items():
+        if not NET_SCOPE.match(name) or name not in stats or not stats[name].isup:
+            continue
+        for a in addrs:
+            if a.family == socket.AF_INET or (a.family == socket.AF_INET6 and not a.address.startswith("fe80")):
+                out.add(name)
+                break
+    return out
+
+
+class History:
+    """Fixed-length ring of floats (None = unknown)."""
+
+    def __init__(self, n: int = HISTORY):
+        self.data: deque[float | None] = deque([None] * n, maxlen=n)
+
+    def push(self, v: float | None) -> None:
+        self.data.append(v)
+
+    def values(self) -> list[float | None]:
+        return list(self.data)
+
+    def last(self) -> float | None:
+        return self.data[-1]
+
+
+@dataclass(frozen=True)
+class Proc:
+    pid: int
+    ppid: int
+    create: float
+    name: str
+    cpu: float | None  # percent of one core; None until two samples exist
+    rss: int | None
+    status: str
+    threads: int | None
+    uid: int | None
+    spark: tuple[float, ...] = ()  # recent CPU% samples, oldest first
+
+
+@dataclass(frozen=True)
+class SystemSnapshot:
+    t: float
+    wall: float
+    cpu_total: float | None
+    per_core: tuple[float, ...]
+    load: tuple[float, float, float]
+    mem_total: int
+    mem_used: int
+    mem_available: int
+    mem_wired: int | None
+    mem_compressed: int | None
+    swap_total: int
+    swap_used: int
+    battery: tuple[float, bool, int | None] | None  # percent, plugged, secs left
+    disk_used: int | None
+    disk_total: int | None
+    disk_read: float | None  # bytes/s
+    disk_write: float | None
+    net_rx: float | None
+    net_tx: float | None
+    net_ifaces: tuple[str, ...]
+    net_rx_total: int
+    net_tx_total: int
+    procs: tuple[Proc, ...]
+    proc_count: int
+    thread_count: int
+    boot: float
+    history: dict = field(default_factory=dict, compare=False)  # name -> list[float|None]
+
+
+def sysctl(name: str) -> str:
+    """One-shot sysctl read at startup (never per frame)."""
+    try:
+        out = subprocess.run(["/usr/sbin/sysctl", "-n", name], capture_output=True,
+                             text=True, timeout=2, check=False).stdout.strip()
+        return out or "—"
+    except (OSError, subprocess.SubprocessError):
+        return "—"
+
+
+def cpu_brand() -> str:
+    return sysctl("machdep.cpu.brand_string")
+
+
+def counter_rates(prev: dict, cur: dict, elapsed: float) -> dict:
+    """Per-device byte rates. Devices that are new, missing or reset (counter went down) are dropped."""
+    if elapsed <= 0:
+        return {}
+    out = {}
+    for name, now in cur.items():
+        before = prev.get(name)
+        if before is None:
+            continue
+        rates = []
+        for a, b in zip(before, now):
+            if b < a:
+                break
+            rates.append((b - a) / elapsed)
+        else:
+            out[name] = tuple(rates)
+    return out
+
+
+class ProcTracker:
+    """CPU% per process identity (pid, create_time) from cumulative cpu seconds."""
+
+    def __init__(self):
+        self.prev: dict[tuple[int, float], tuple[float, float]] = {}  # key -> (cpu seconds, t)
+        self.sparks: dict[tuple[int, float], deque] = {}
+
+    def update(self, rows, now: float) -> list[Proc]:
+        seen: dict[tuple[int, float], tuple[float, float]] = {}
+        sparks: dict[tuple[int, float], deque] = {}
+        out: list[Proc] = []
+        for info in rows:
+            status = info.get("status") or "?"
+            if status in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                continue
+            pid, create = info.get("pid"), info.get("create_time")
+            if pid is None or create is None:
+                continue
+            key = (pid, create)
+            ct = info.get("cpu_times")
+            cpu = None
+            if ct is not None:
+                secs = ct.user + ct.system
+                seen[key] = (secs, now)
+                before = self.prev.get(key)
+                if before is not None and now > before[1] and secs >= before[0]:
+                    cpu = 100.0 * (secs - before[0]) / (now - before[1])
+            mi = info.get("memory_info")
+            uids = info.get("uids")
+            spark = self.sparks.get(key) or deque(maxlen=SPARK)
+            if cpu is not None:
+                spark.append(cpu)
+            sparks[key] = spark
+            out.append(Proc(pid, info.get("ppid") or 0, create, info.get("name") or "?", cpu,
+                            mi.rss if mi is not None else None, status, info.get("num_threads"),
+                            uids.real if uids is not None else None, tuple(spark)))
+        self.prev = seen
+        self.sparks = sparks
+        return out
+
+
+def scan_processes():
+    """process_iter rows; fields that are denied come back None, exited processes are skipped."""
+    for p in psutil.process_iter(PROC_ATTRS, ad_value=None):
+        yield p.info
+
+
+class SystemSampler:
+    def __init__(self, clock=time.monotonic, scan=scan_processes):
+        self.clock = clock
+        self.scan = scan
+        self.procs = ProcTracker()
+        self.last_t: float | None = None
+        self.prev_disk: dict = {}
+        self.prev_net: dict = {}
+        self.hist = {k: History() for k in ("cpu", "mem", "swap", "net_rx", "net_tx", "disk_r", "disk_w", "gpu")}
+        self.core_hist: list[History] = []
+        self.boot = psutil.boot_time()
+        psutil.cpu_percent(percpu=True)  # prime nonblocking deltas
+        psutil.cpu_percent()
+
+    def sample(self) -> SystemSnapshot:
+        now = self.clock()
+        elapsed = now - self.last_t if self.last_t is not None else 0.0
+        first = self.last_t is None
+        self.last_t = now
+        per_core = tuple(psutil.cpu_percent(percpu=True))
+        total = psutil.cpu_percent()
+        cpu_total = None if first else total
+        while len(self.core_hist) < len(per_core):
+            self.core_hist.append(History())
+        for h, v in zip(self.core_hist, per_core):
+            h.push(None if first else v)
+        vm = psutil.virtual_memory()
+        sw = psutil.swap_memory()
+        try:
+            du = psutil.disk_usage(DATA_VOLUME if os.path.isdir(DATA_VOLUME) else "/")
+            disk_used, disk_total = du.used, du.total
+        except OSError:
+            disk_used = disk_total = None
+        try:
+            b = psutil.sensors_battery()
+            battery = (b.percent, bool(b.power_plugged), b.secsleft if b.secsleft and b.secsleft > 0 else None) if b else None
+        except (OSError, RuntimeError):
+            battery = None
+        disk_now = {k: (v.read_bytes, v.write_bytes) for k, v in (psutil.disk_io_counters(perdisk=True) or {}).items()}
+        links = active_links()
+        net_now = {k: (v.bytes_recv, v.bytes_sent) for k, v in psutil.net_io_counters(pernic=True).items()
+                   if k in links}
+        drates = counter_rates(self.prev_disk, disk_now, elapsed)
+        nrates = counter_rates(self.prev_net, net_now, elapsed)
+        self.prev_disk, self.prev_net = disk_now, net_now
+        dr = sum(r[0] for r in drates.values()) if drates else None
+        dw = sum(r[1] for r in drates.values()) if drates else None
+        rx = sum(r[0] for r in nrates.values()) if nrates else None
+        tx = sum(r[1] for r in nrates.values()) if nrates else None
+        procs = self.procs.update(self.scan(), now)
+        used = vm.total - vm.available
+        for k, v in (("cpu", cpu_total), ("mem", 100.0 * used / vm.total if vm.total else None),
+                     ("swap", sw.percent if sw.total else None), ("net_rx", rx), ("net_tx", tx),
+                     ("disk_r", dr), ("disk_w", dw)):
+            self.hist[k].push(v)
+        history = {k: h.values() for k, h in self.hist.items()}
+        history["cores"] = [h.values() for h in self.core_hist]
+        return SystemSnapshot(
+            t=now, wall=time.time(), cpu_total=cpu_total, per_core=per_core if not first else tuple(),
+            load=os.getloadavg(), mem_total=vm.total, mem_used=used, mem_available=vm.available,
+            mem_wired=getattr(vm, "wired", None), mem_compressed=None,
+            swap_total=sw.total, swap_used=sw.used, battery=battery, disk_used=disk_used, disk_total=disk_total,
+            disk_read=dr, disk_write=dw, net_rx=rx, net_tx=tx, net_ifaces=tuple(sorted(net_now)),
+            net_rx_total=sum(v[0] for v in net_now.values()), net_tx_total=sum(v[1] for v in net_now.values()),
+            procs=tuple(procs), proc_count=len(procs), thread_count=sum(p.threads or 0 for p in procs),
+            boot=self.boot, history=history,
+        )
+
+    def push_gpu(self, v: float | None) -> None:
+        self.hist["gpu"].push(v)
+
+
+def sort_procs(procs, key: str = "cpu"):
+    if key == "rss":
+        return sorted(procs, key=lambda p: (-(p.rss or 0), -(p.cpu or 0.0), p.pid))
+    return sorted(procs, key=lambda p: (-(p.cpu or 0.0), -(p.rss or 0), p.pid))

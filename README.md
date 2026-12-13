@@ -1,2 +1,64 @@
 # agenttop
-Terminal system, AI agent and token burn monitor for macOS
+
+A btop-style terminal monitor for macOS that puts system load, local and cloud AI agents, and live token
+burn/spend on one screen.
+
+```
+uv sync --locked
+uv run agenttop              # interactive dashboard
+uv run agenttop --once       # one plain-text screen (default when not attached to a TTY)
+uv run agenttop --offline    # never contact cloud providers
+uv run agenttop --tokenwatch /abs/path/tokenwatch.py
+```
+
+Requires macOS, Python 3.14 (via `uv`) and, for token burn, a local
+Tokenwatch checkout at `~/Projects/tokenwatch/tokenwatch.py`.
+
+## Panels
+
+| Panel | Contents |
+|---|---|
+| ¹ cpu | Total CPU braille graph mirrored with GPU utilization, per-core sparklines, CPU/GPU die temperature, system power, load average, fan RPM, battery, uptime |
+| mem | Used / available / wired memory, swap, data volume |
+| net | `en*` links with a routable address: down/up graph, current and peak rates, totals, disk read/write |
+| ⁴ token burn | Per-minute tokens over the last hour, 5-minute tokens/min, fresh tokens/min (no cache reads), equivalent $/hr, last hour and today, per Tokenwatch bucket |
+| ² proc | All readable processes with CPU sparkline, threads, user, RSS and the agent tree each belongs to |
+| ³ agents | Local agent clients and services (self vs tree CPU), cloud jobs, recently metered sessions |
+
+Views: `1` overview, `2` processes, `3` agents with a per-agent process tree, `4` usage by provider and model.
+Keys: `↑↓`/`j k` select, `Tab` switches the overview list, `s` CPU/RSS sort, `/` filter, `Esc` clear, `?` help, `q` quit.
+
+## Readings
+
+- Process CPU is a share of one core (it can exceed 100%); host CPU is busy % across all cores.
+- Fan RPM, temperatures and system power come from the Apple SMC, GPU utilization from IOAccelerator, both read-only through IOKit.
+  An unavailable reading shows `—` or `unavailable` with a reason; it is never shown as zero.
+- Agent rows show local process facts (PID, uptime, CPU, RSS, OS state), not whether a model is generating.
+  Metered sessions come from usage journals and are never joined to PIDs.
+- Dollar figures price tokens with your Tokenwatch price table (`~/.config/tokenwatch/prices.json`) or use
+  provider-reported cost. They are token value, not invoices. Unpriced tokens mark totals `partial`/`*` and never count as $0.
+
+## Token usage sources
+
+Watched with native file events, consumed incrementally from the last byte offset:
+Claude Code (`$CLAUDE_CONFIG_DIR/projects` or `~/.claude/projects`), Codex (`$CODEX_HOME/sessions`), omp
+(`~/.omp/agent/sessions`) and Antler (`~/.antler/harness/agent/sessions`, override `AGENTTOP_ANTLER_SESSIONS`).
+Cursor usage is read from Tokenwatch's local cache and live file; agenttop never triggers a Cursor sync.
+
+## Cloud agents (opt-in)
+
+Remote jobs without a local PID are listed when a dedicated read-only token is exported:
+
+| Variable | Source |
+|---|---|
+| `AGENTTOP_CURSOR_API_KEY` | Cursor Cloud Agents (`GET /v1/agents`) |
+| `AGENTTOP_GITHUB_TOKEN` | GitHub Copilot agent tasks; token needs *Agent tasks: read* |
+
+Only provider, ID, state and timestamps are kept. Polls every 30 s, backs off on errors, pauses on 401/403.
+Existing CLI logins, keychains and browser cookies are never read.
+
+## Development
+
+```
+uv run --locked python -m unittest discover -s tests -v
+```
