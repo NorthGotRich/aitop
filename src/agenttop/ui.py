@@ -759,7 +759,8 @@ class Painter:
         status = {"ok": "connected", "no fans": "no fans", "unavailable": "unavailable"}[fans.status]
         cv.put(2, 2, f"Apple SMC · {status} · {age} ago", R.GREEN if fans.status == "ok" else R.AMBER, maxw=w - 4)
         if w >= 78:
-            cv.put(2, w - 31, "Sensor interval: 2 seconds", R.DIM)
+            label = f"Sensor interval: {SENSOR_SEC:g} s"
+            cv.put(2, w - 4 - cells(label), label, R.DIM)
         if fans.status != "ok":
             cv.put(3, 2, clip(fans.reason or "No fans reported by this Mac", w - 4), R.AMBER)
         self.s.fan_index = max(0, min(self.s.fan_index, len(fans.rpms) - 1))
@@ -938,6 +939,8 @@ class Painter:
             for lab, pct, resets, proj, detail in rows:
                 if yy >= end:
                     break
+                if cells(lab) >= label_w:
+                    lab = lab.split(" (")[0]
                 cv.put(yy, ix + 2, clip(lab, label_w - 1), R.MAIN)
                 bx = ix + 2 + label_w
                 if pct is None:
@@ -1572,7 +1575,7 @@ class Painter:
             cv.put(y + 1, ix + 1, clip(u.reason or "waiting for Tokenwatch…", iw - 2), R.AMBER if u.status != "unavailable" else R.RED)
             return
         t = u.total
-        sw = min(40, max(30, iw * 2 // 5))
+        sw = min(46, max(34, iw * 2 // 5))  # three money columns need ≥ 8 cells each ("$123.45*")
         if iw - sw < 24:  # too narrow for both: the table alone is more informative
             sw = iw
         gw = iw - sw - 1
@@ -1812,10 +1815,11 @@ class Painter:
             # Share the rows: headers (local, columns, cloud, metered, columns) + summary lines, then clients
             # (busiest first) and active sessions split what is left so neither group disappears.
             jobs = sum(len(s.jobs) for s in self.cloud)
-            if 5 + jobs + 3 + 1 > h - 2:  # no room for the "+N earlier today" line
+            heads = 5 if h - 2 >= 9 else 3  # very short: drop both column-header rows
+            if heads + jobs + 3 + 1 > h - 2:  # no room for the "+N earlier today" line
                 idle = []
-            fixed = 5 + (1 if idle else 0) + jobs
-            room = max(2, h - 2 - fixed)
+            fixed = heads + (1 if idle else 0) + jobs
+            room = max(1, h - 2 - fixed)
             client_room = room - min(len(sessions) or 1, max(1, room // 2))
             if services or len(clients) > client_room:
                 client_room -= 1  # the "+N more" summary line
@@ -1886,7 +1890,9 @@ class Painter:
                 cv.put(yy, xx, rjust("RSS", 6), R.TITLE, True)
                 xx += 7
             cv.put(yy, xx, "state", R.TITLE, True, ix + iw - xx)
-        lines.append((None, colhead))
+        no_heads = tight and h - 2 < 9
+        if not no_heads:
+            lines.append((None, colhead))
         for a in clients + (services if not tight else []):
             lines.append((("agent", a.pid, a.create), agent_row(a)))
         if hidden_clients or (tight and services):
@@ -1973,7 +1979,8 @@ class Painter:
                     cv.put(yy, xx, align(value, width), color, s is None)
                     xx += width + 1
 
-            lines.append((None, session_line))
+            if not no_heads:
+                lines.append((None, session_line))
             for s in sessions:
                 lines.append((("sess", s.bucket, s.source, s.key), lambda yy, s=s: session_line(yy, s)))
             if idle:
