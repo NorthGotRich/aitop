@@ -19,6 +19,7 @@ AMBER = 214
 RED = 203
 SELECT_BG = 236
 BG = -1  # terminal default; themes may set a solid background
+FORCE_BG = False  # light themes always paint their background (dark terminal text would be unreadable)
 GRAPH_SYMBOL = "braille"  # "braille" | "block" | "tty"
 
 GRADIENTS = {
@@ -65,9 +66,68 @@ THEMES = {
                                   "gpu": (97, 134, 141, 176, 183), "mem": (66, 72, 108, 150, 186, 179),
                                   "down": (24, 31, 74, 117, 153), "up": (96, 133, 169, 205, 211),
                                   "tok": (137, 173, 179, 215, 222), "temp": (72, 108, 150, 179, 209, 204)}},
+    "Catppuccin Mocha": {"BG": 235, "BORDER": 60, "TITLE": 189, "HOTKEY": 211, "MAIN": 189, "DIM": 103, "FAINT": 237,
+                         "CYAN": 117, "GREEN": 150, "AMBER": 216, "RED": 211, "SELECT_BG": 238,
+                         "gradients": {"cpu": (60, 61, 104, 111, 117, 152, 151, 186, 216, 211),
+                                       "gpu": (97, 140, 183, 219), "mem": (65, 108, 150, 186, 216, 211),
+                                       "down": (61, 104, 111, 117, 153), "up": (96, 139, 176, 183, 218),
+                                       "tok": (180, 216, 223, 229), "temp": (151, 186, 216, 210, 211)}},
+    "One Dark": {"BG": 235, "BORDER": 59, "TITLE": 255, "HOTKEY": 204, "MAIN": 249, "DIM": 243, "FAINT": 237,
+                 "CYAN": 74, "GREEN": 114, "AMBER": 180, "RED": 204, "SELECT_BG": 237,
+                 "gradients": {"cpu": (23, 30, 37, 74, 114, 150, 180, 173, 204), "gpu": (61, 98, 134, 170, 176),
+                               "mem": (29, 65, 114, 150, 180, 173), "down": (24, 31, 74, 75, 117),
+                               "up": (97, 133, 170, 176, 212), "tok": (137, 173, 180, 215, 222),
+                               "temp": (114, 150, 180, 173, 204)}},
+    "Solarized Dark": {"BG": 234, "BORDER": 240, "TITLE": 230, "HOTKEY": 166, "MAIN": 248, "DIM": 244, "FAINT": 236,
+                       "CYAN": 37, "GREEN": 106, "AMBER": 136, "RED": 160, "SELECT_BG": 235,
+                       "gradients": {"cpu": (24, 31, 37, 36, 106, 142, 136, 166, 160), "gpu": (61, 62, 99, 125, 162),
+                                     "mem": (29, 36, 106, 136, 166), "down": (24, 25, 33, 37, 73),
+                                     "up": (90, 125, 162, 168, 169), "tok": (94, 130, 136, 172, 178),
+                                     "temp": (37, 106, 136, 166, 160)}},
+    "Everforest": {"BG": 236, "BORDER": 243, "TITLE": 223, "HOTKEY": 174, "MAIN": 187, "DIM": 245, "FAINT": 238,
+                   "CYAN": 109, "GREEN": 144, "AMBER": 179, "RED": 167, "SELECT_BG": 238,
+                   "gradients": {"cpu": (65, 108, 144, 150, 186, 179, 173, 167), "gpu": (96, 132, 139, 175),
+                                 "mem": (65, 108, 144, 186, 179), "down": (66, 73, 109, 110, 152),
+                                 "up": (96, 132, 138, 175, 181), "tok": (137, 173, 179, 180, 186),
+                                 "temp": (108, 144, 179, 173, 167)}},
+    "Rosé Pine": {"BG": 234, "BORDER": 60, "TITLE": 189, "HOTKEY": 211, "MAIN": 188, "DIM": 103, "FAINT": 236,
+                  "CYAN": 152, "GREEN": 109, "AMBER": 222, "RED": 204, "SELECT_BG": 237,
+                  "gradients": {"cpu": (24, 31, 67, 109, 152, 183, 217, 222, 204), "gpu": (97, 140, 183, 219),
+                                "mem": (31, 73, 109, 152, 222), "down": (24, 31, 73, 152, 153),
+                                "up": (96, 139, 183, 217, 218), "tok": (180, 216, 222, 223),
+                                "temp": (109, 152, 222, 217, 204)}},
+    "Kanagawa": {"BG": 235, "BORDER": 59, "TITLE": 230, "HOTKEY": 167, "MAIN": 187, "DIM": 243, "FAINT": 237,
+                 "CYAN": 110, "GREEN": 107, "AMBER": 179, "RED": 167, "SELECT_BG": 238,
+                 "gradients": {"cpu": (24, 60, 67, 110, 107, 143, 179, 173, 167), "gpu": (60, 97, 140, 176),
+                               "mem": (65, 107, 143, 179, 173), "down": (24, 60, 67, 110, 152),
+                               "up": (96, 139, 140, 176, 211), "tok": (137, 179, 180, 186, 223),
+                               "temp": (107, 143, 179, 173, 167)}},
+    "Matrix": {"BG": 232, "BORDER": 22, "TITLE": 46, "HOTKEY": 118, "MAIN": 40, "DIM": 28, "FAINT": 234,
+               "CYAN": 46, "GREEN": 46, "AMBER": 154, "RED": 196, "SELECT_BG": 22,
+               "gradients": {k: (22, 28, 34, 40, 46, 82, 118, 154, 190) for k in _BASE_GRADIENTS}},
     "Monochrome": {"BORDER": 241, "TITLE": 255, "HOTKEY": 255, "MAIN": 252, "DIM": 245, "FAINT": 238,
                    "CYAN": 250, "GREEN": 252, "AMBER": 254, "RED": 255, "SELECT_BG": 238,
                    "gradients": {k: (240, 242, 244, 246, 248, 250, 252, 254) for k in _BASE_GRADIENTS}},
+    "Solarized Light": {"light": True, "BG": 230, "BORDER": 244, "TITLE": 235, "HOTKEY": 166, "MAIN": 240,
+                        "DIM": 245, "FAINT": 187, "CYAN": 31, "GREEN": 64, "AMBER": 136, "RED": 160,
+                        "SELECT_BG": 187,
+                        "gradients": {"cpu": (31, 37, 36, 64, 100, 136, 130, 166, 160), "gpu": (61, 62, 98, 125, 162),
+                                      "mem": (29, 64, 100, 136, 166), "down": (25, 31, 32, 37, 30),
+                                      "up": (89, 125, 126, 162, 161), "tok": (94, 130, 136, 172, 166),
+                                      "temp": (31, 64, 136, 166, 160)}},
+    "Catppuccin Latte": {"light": True, "BG": 255, "BORDER": 248, "TITLE": 236, "HOTKEY": 161, "MAIN": 238,
+                         "DIM": 245, "FAINT": 253, "CYAN": 32, "GREEN": 70, "AMBER": 172, "RED": 161,
+                         "SELECT_BG": 253,
+                         "gradients": {"cpu": (25, 32, 31, 70, 106, 172, 166, 161), "gpu": (61, 98, 134, 170),
+                                       "mem": (29, 70, 106, 172, 166), "down": (25, 26, 32, 31, 37),
+                                       "up": (91, 127, 163, 161, 162), "tok": (130, 166, 172, 208),
+                                       "temp": (32, 70, 172, 166, 161)}},
+    "GitHub Light": {"light": True, "BG": 231, "BORDER": 250, "TITLE": 234, "HOTKEY": 25, "MAIN": 236,
+                     "DIM": 243, "FAINT": 254, "CYAN": 25, "GREEN": 28, "AMBER": 130, "RED": 160, "SELECT_BG": 254,
+                     "gradients": {"cpu": (25, 26, 32, 28, 64, 130, 166, 160), "gpu": (54, 55, 92, 128),
+                                   "mem": (22, 28, 64, 130, 166), "down": (17, 18, 25, 26, 32),
+                                   "up": (53, 89, 125, 126, 161), "tok": (94, 130, 166, 172),
+                                   "temp": (28, 64, 130, 166, 160)}},
 }
 
 
@@ -77,6 +137,7 @@ def apply_theme(name: str) -> None:
     g = globals()
     for role in ROLES:
         g[role] = theme.get(role, _BASE_ROLES[role])
+    g["FORCE_BG"] = bool(theme.get("light"))
     GRADIENTS.clear()
     GRADIENTS.update(_BASE_GRADIENTS)
     for key, ramp in theme.get("gradients", {}).items():

@@ -15,7 +15,10 @@ from dataclasses import dataclass, field
 KERNEL_INDEX_SMC = 2
 CMD_READ_KEYINFO = 9
 CMD_READ_INDEX = 8
-TEMP_GROUPS = {"cpu": ("Tp", "Te"), "gpu": ("Tg",)}  # Apple Silicon die sensors: perf/eff cores, GPU
+# Apple Silicon die sensors: Tp* performance-cluster, Te* efficiency-cluster, Tg* GPU. "cpu" spans both clusters.
+TEMP_GROUPS = {"cpu": ("Tp", "Te"), "p": ("Tp",), "e": ("Te",), "gpu": ("Tg",)}
+# SMC power rails (watts, flt): system total, DC input from the adapter, battery (as named by Stats/iStat).
+POWER_KEYS = {"system": "PSTR", "adapter": "PDTR", "battery": "PPBR"}
 GPU_KEYS = {  # IOAccelerator PerformanceStatistics; missing fields are simply absent
     "device": b"Device Utilization %", "renderer": b"Renderer Utilization %", "tiler": b"Tiler Utilization %",
     "used_mem": b"In use system memory", "alloc_mem": b"Alloc system memory",
@@ -259,6 +262,9 @@ class Temps:
     cpu_avg: float | None = None
     cpu_max: float | None = None
     gpu_avg: float | None = None
+    p_avg: float | None = None  # performance ("Super") cluster
+    e_avg: float | None = None  # efficiency cluster
+    gpu_max: float | None = None
 
 
 @dataclass(frozen=True)
@@ -269,6 +275,7 @@ class SensorSnapshot:
     temps: Temps = Temps()
     power: float | None = None  # system total watts (SMC PSTR)
     gpu_detail: dict = field(default_factory=dict)  # renderer/tiler %, used/alloc memory bytes
+    rails: dict = field(default_factory=dict)  # "adapter"/"battery" watts when the SMC reports them
 
 
 class MacSensors:
@@ -373,12 +380,13 @@ class MacSensors:
                 key = self.smc.key_at(i)
             except SMCError:
                 continue
-            group = next((g for g, pre in TEMP_GROUPS.items() if key.startswith(pre)), None)
-            if group is None:
+            hits = [g for g, prefixes in TEMP_GROUPS.items() if key.startswith(prefixes)]
+            if not hits:
                 continue
             try:
                 if self.smc.key_info(key)[1] == "flt " and 5 < self.smc.read(key) < 130:
-                    groups[group].append(key)
+                    for group in hits:
+                        groups[group].append(key)
             except SMCError:
                 continue
         return groups
@@ -388,19 +396,22 @@ class MacSensors:
             return Temps()
         if self.temp_keys is None:
             self.temp_keys = self._discover_temps()
-        vals: dict[str, list[float]] = {}
-        for group, keys in self.temp_keys.items():
-            out = vals.setdefault(group, [])
+        readings: dict[str, float] = {}  # each key is read once even when it belongs to two groups
+        for keys in self.temp_keys.values():
             for key in keys:
+                if key in readings:
+                    continue
                 try:
                     v = self.smc.read(key)
                 except SMCError:
                     continue
                 if 5 < v < 130:
-                    out.append(v)
+                    readings[key] = v
+        vals = {g: [readings[k] for k in keys if k in readings] for g, keys in self.temp_keys.items()}
+        avg = lambda xs: sum(xs) / len(xs) if xs else None  # noqa: E731
         cpu, gpu = vals.get("cpu") or [], vals.get("gpu") or []
-        return Temps(sum(cpu) / len(cpu) if cpu else None, max(cpu) if cpu else None,
-                     sum(gpu) / len(gpu) if gpu else None)
+        return Temps(avg(cpu), max(cpu) if cpu else None, avg(gpu), avg(vals.get("p") or []),
+                     avg(vals.get("e") or []), max(gpu) if gpu else None)
 
     def gpu(self) -> dict[str, float]:
         t = self._transport()
@@ -411,19 +422,26 @@ class MacSensors:
         except (OSError, ValueError):
             return {}
 
-    def power(self) -> float | None:
+    def power(self) -> dict[str, float]:
+        """Watts per SMC rail that this Mac reports; missing rails are absent, never 0."""
         if self.smc is None:
-            return None
-        try:
-            w = self.smc.read("PSTR")
-        except SMCError:
-            return None
-        return w if w < 1000 else None
+            return {}
+        out = {}
+        for name, key in POWER_KEYS.items():
+            try:
+                w = self.smc.read(key)
+            except SMCError:
+                continue
+            if w < 1000:
+                out[name] = w
+        return out
 
     def sample(self) -> SensorSnapshot:
         fans = self.fans()
         gpu = self.gpu()
-        return SensorSnapshot(self.clock(), fans, gpu.get("device"), self.temps(), self.power(), gpu)
+        rails = self.power()
+        return SensorSnapshot(self.clock(), fans, gpu.get("device"), self.temps(), rails.pop("system", None),
+                              gpu, rails)
 
     def close(self) -> None:
         if self._t is not None and self._own:

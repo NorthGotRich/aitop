@@ -49,6 +49,26 @@ class LayoutTest(unittest.TestCase):
         self.assertLess(narrow["proc"][3], wide["proc"][3])
 
 
+class ThemeTest(unittest.TestCase):
+    def test_every_theme_defines_valid_roles_and_ramps(self):
+        from agenttop import render as R
+
+        try:
+            for name in R.THEMES:
+                R.apply_theme(name)
+                for role in R.ROLES:
+                    value = getattr(R, role)
+                    self.assertTrue(value == -1 or 0 <= value <= 255, (name, role, value))
+                for key in R._BASE_GRADIENTS:
+                    self.assertTrue(R.GRADIENTS[key] and all(0 <= c <= 255 for c in R.GRADIENTS[key]), (name, key))
+                if R.THEMES[name].get("light"):
+                    self.assertTrue(R.FORCE_BG and R.BG != -1, name)
+                    self.assertNotEqual(R.MAIN, R.BG, name)
+            self.assertGreaterEqual(len(R.THEMES), 16)
+        finally:
+            R.apply_theme("Default")
+
+
 class ConfigTest(unittest.TestCase):
     def test_round_trip_and_type_checks(self):
         from agenttop.ui import State

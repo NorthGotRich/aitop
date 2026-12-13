@@ -37,8 +37,10 @@ OPTIONS = {
 }
 SYMBOLS = ("braille", "block", "tty")
 OPTION_HELP = {
-    "theme": "Color theme for borders, text, highlights and every graph gradient. Needs a 256-color terminal; "
-             "NO_COLOR keeps output monochrome.",
+    "theme": "Color theme for borders, text, highlights, background and every graph gradient. 16 themes: "
+             "Default, Nord, Gruvbox, Dracula, Tokyo Night, Catppuccin Mocha, One Dark, Solarized Dark, Everforest, "
+             "Rosé Pine, Kanagawa, Matrix, Monochrome, and light Solarized Light, Catppuccin Latte, GitHub Light "
+             "(light themes always paint their background). Needs a 256-color terminal.",
     "theme_bg": "Paint the theme's own background color. Set to False to keep your terminal background "
                 "(and transparency).",
     "graph_symbol": "braille: 2x4 dots per cell, the most detail. block: solid half-block bars. "
@@ -771,7 +773,7 @@ class Painter:
             else:
                 label += " —"
             labels.append(label)
-        for label, col, color in ((labels[0], gx, R.CYAN), (labels[1], gx + gw - len(labels[1]) - 2, 141)):
+        for label, col, color in ((labels[0], gx, R.CYAN), (labels[1], gx + gw - len(labels[1]) - 2, R.grad("gpu", 0.7))):
             cv.put(axis, col, f" {label} ", color, True)
         if compact:
             if window > 1:
@@ -830,11 +832,16 @@ class Painter:
                             snap.cpu_total, "cpu", snap.history["cpu"], 100, _fmt_temp(cpu_t), _temp_color(cpu_t))
         split = []
         if snap.cpu_user is not None:
-            split = [("usr", f"{snap.cpu_user:.0f}%", R.CYAN), ("sys", f"{snap.cpu_sys:.0f}%", 133)]
+            split = [("usr", f"{snap.cpu_user:.0f}%", R.CYAN), ("sys", f"{snap.cpu_sys:.0f}%", R.grad("up", 0.6))]
         clusters = " + ".join(f"{n}{name[0]}" for name, n in self.m.clusters)
         if clusters:
             split.append(("cores", clusters, R.MAIN))
-        if temps and temps.cpu_max is not None:
+        if temps and (temps.p_avg is not None or temps.e_avg is not None):
+            names = [n for n, _ in self.m.clusters] or ["Performance", "Efficiency"]
+            for label, value in ((names[0][0], temps.p_avg), (names[-1][0], temps.e_avg)):
+                if value is not None:
+                    split.append((label, _fmt_temp(value), _temp_color(value)))
+        elif temps and temps.cpu_max is not None:
             split.append(("hot", _fmt_temp(temps.cpu_max), _temp_color(temps.cpu_max)))
         cores = snap.per_core
         la = snap.load
@@ -858,6 +865,17 @@ class Painter:
             if sw >= 4:
                 spark(cv, yy, x + 5 + cells(txt), sw, self.m.power_hist.values(), max(pvals + [20.0]), "temp")
             cv.put(yy, x + w - cells(stats), stats, R.DIM)
+
+        rails = sens.rails if sens else {}
+        rail_items = []
+        if "adapter" in rails:
+            rail_items.append(("in", f"{rails['adapter']:.1f}W", R.GREEN))
+        if "battery" in rails:
+            rail_items.append(("batt", f"{rails['battery']:.1f}W", R.AMBER))
+        if snap.battery:
+            pct, plugged, left = snap.battery
+            state = "AC" if plugged else (f"{left // 3600}:{left % 3600 // 60:02d} left" if left else "battery")
+            rail_items.append(("BAT", f"{pct:.0f}% {state}", R.grad("mem", 1 - pct / 100)))
 
         gpu = sens.gpu if sens else None
         gpu_t = temps.gpu_avg if temps else None
@@ -925,7 +943,10 @@ class Painter:
         if split:
             layout.append((5, kv_line(split)))
         layout += [(1, r) for r in core_rows]
-        layout += [(4, load_row), (3, power_row), (0, gpu_line)]
+        layout += [(4, load_row), (3, power_row)]
+        if rail_items:
+            layout.append((7, kv_line(rail_items)))
+        layout.append((0, gpu_line))
         if gitems:
             layout.append((2, kv_line(gitems)))
         layout.append((6, fan_row))
@@ -1001,7 +1022,7 @@ class Painter:
                     cv.put(fy + gh, ix, f"{floor:5.0f}", R.DIM)
             if tgt is not None and gh >= 2:
                 tr = round((tgt - floor) / (ceil - floor) * (gh - 1))
-                cv.put(fy + gh - tr, ix + gutter, "╌" * plot if cv.unicode else "-" * plot, 94)
+                cv.put(fy + gh - tr, ix + gutter, "╌" * plot if cv.unicode else "-" * plot, R.grad("tok", 0.2))
             graph(cv, fy + 1, ix + gutter, plot, gh, [None if v is None else v - floor for v in vals],
                   ceil - floor, "temp")
             if i == n - 1 and not footer and gh >= 2:
@@ -1085,7 +1106,7 @@ class Painter:
     def net_box(self, y: int, x: int, w: int, h: int) -> None:
         cv, snap = self.cv, self.sys
         scope = "+".join(snap.net_ifaces) if snap and snap.net_ifaces else "no link"
-        box(cv, y, x, w, h, "Network", right=clip(scope, max(6, w // 2 - 4)), title_color=117)
+        box(cv, y, x, w, h, "Network", right=clip(scope, max(6, w // 2 - 4)), title_color=R.grad("down", 0.8))
         if snap is None:
             return
         ix, iw = x + 1, w - 2
@@ -1979,7 +2000,7 @@ def run(stdscr, mon: Monitor) -> None:
         h, w = stdscr.getmaxyx()
         R.apply_theme(state.theme)
         R.GRAPH_SYMBOL = state.graph_symbol
-        scr.theme_bg = state.theme_bg and R.BG != -1
+        scr.theme_bg = (state.theme_bg or R.FORCE_BG) and R.BG != -1
         cv = Canvas(w, h, uni and not state.ascii)
         Painter(mon, state, cv).draw()
         scr.blit(cv)
