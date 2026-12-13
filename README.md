@@ -11,7 +11,7 @@ uv run agenttop --offline    # never contact cloud providers or limit endpoints
 uv run agenttop --tokenwatch /abs/path/tokenwatch.py
 ```
 
-Keep the agenthealth checkout at `../agenthealth` for the local uv dependency. The Agents view (3) shows session health for Claude and Codex requests in the last five minutes. Press **H** to inspect metrics, use ← and → to change sessions, ↑ and ↓ to scroll, and H or Escape to return.
+Keep the agenthealth checkout at `../agenthealth` for the local uv dependency. The Agents view (3) shows session health for Claude, Codex, OMP, and Cursor transcripts touched in the last five minutes. Cursor transcripts have no timestamps, so they do not appear in that window. Press **H** to inspect metrics, use ← and → to change sessions, ↑ and ↓ to scroll, and H or Escape to return.
 
 Requires macOS, Python 3.14 (via `uv`) and, for token burn, a local
 Tokenwatch checkout at `~/Projects/tokenwatch/tokenwatch.py`.
