@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from agenthealth.live import Live
 
 from . import config
+from .health import inspector
 from . import limits as LM
 from . import layout as L
 from . import render as R
@@ -176,6 +177,10 @@ class State:
     auto_scale: bool = False
     hits: list = field(default_factory=list)
     fan_index: int = 0
+    inspecting: bool = False
+    health_key: tuple | None = None
+    health_step: int = 0
+    health_offset: int = 0
     theme_bg: bool = False
     graph_symbol: str = "braille"
     hidden: set = field(default_factory=set)  # panels switched off in Options › layout
@@ -348,7 +353,10 @@ class Painter:
         elif st.view == "processes":
             self.view_procs()
         elif st.view == "agents":
-            self.view_agents()
+            if st.inspecting:
+                inspector(cv, st, self.m.sensors.classifier.reports)
+            else:
+                self.view_agents()
         elif st.view == "fans":
             self.fans_view()
         elif small:
@@ -579,6 +587,8 @@ class Painter:
         label = st.layout if overview else st.view
         x = cv.put(y, 0, f" {label} ", R.CYAN, True, bg=R.SELECT_BG)
         keys = [("m", "menu"), ("o", "options")]
+        if st.view == "agents":
+            keys.insert(0, ("H", "back" if st.inspecting else "health"))
         if overview:
             keys.append(("l", "preset"))
             if st.layout not in ("stacked", "telemetry"):
@@ -2334,7 +2344,22 @@ def handle_key(state: State, key: int | str) -> bool:
     if state.view == "fans" and key in (curses.KEY_UP, curses.KEY_DOWN, "j", "k"):
         state.fan_index += 1 if key in (curses.KEY_DOWN, "j") else -1
         return True
+    if state.view == "agents":
+        if ch == "H" or (state.inspecting and key == 27):
+            state.inspecting = not state.inspecting
+            return True
+        if state.inspecting:
+            if key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+                state.health_step += 1 if key == curses.KEY_RIGHT else -1
+                state.health_offset = 0
+                return True
+            moves = {curses.KEY_UP: -1, curses.KEY_DOWN: 1, "j": 1, "k": -1,
+                     curses.KEY_NPAGE: 10, curses.KEY_PPAGE: -10}
+            if key in moves:
+                state.health_offset += moves[key]
+                return True
     if ch in VIEWS:
+        state.inspecting = False
         state.view = VIEWS[ch]
         state.focus = LIST_FOR_VIEW[state.view]
         return True
