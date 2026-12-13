@@ -145,6 +145,21 @@ class OptionsTest(unittest.TestCase):
             _change(st, "limits_refresh", -1)
         self.assertEqual(st.limits_refresh, 5)
 
+    def test_r_requests_refresh_of_every_connected_provider(self):
+        from types import SimpleNamespace
+
+        from agenttop.ui import Monitor, handle_key
+
+        st = State(accounts={"claude": "app", "codex": "token"})
+        handle_key(st, "r")
+        self.assertTrue(st.refresh_now)
+        polled = []
+        mon = SimpleNamespace(limits=SimpleNamespace(poll_now=polled.append, configure=lambda *a: None),
+                              limits_applied=None)
+        Monitor.apply_accounts(mon, st)
+        self.assertEqual(sorted(polled), ["claude", "codex"])
+        self.assertEqual(st.poll_request, "")
+
     def test_interval_steps_reach_50ms(self):
         self.assertEqual([_interval_step(v, -1) for v in (1000, 500, 100, 50)], [900, 450, 50, 50])
         self.assertEqual([_interval_step(v, 1) for v in (450, 1900, 2000, 10000)], [500, 2000, 2500, 10000])

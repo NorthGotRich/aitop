@@ -101,6 +101,7 @@ HELP = [
     ("l", "cycle layouts; Studio puts system charts beside the lists"),
     ("[ ]   { }   0", "adjust left width, CPU height, reset layout"),
     ("- +", "faster/slower sampling (50 ms steps below 0.5 s, down to 50 ms)"),
+    ("r", "refresh now: sample, re-read usage logs and connected plan limits"),
     ("a", "switch between Unicode and plain ASCII"),
     ("s", "sort processes by CPU or resident memory"),
     ("/  Esc", "filter names, tools, models and IDs · clear filter"),
@@ -190,7 +191,8 @@ class State:
     prompt: str = ""  # provider whose token is being pasted
     prompt_buf: str = ""
     notice: str = ""
-    poll_request: str = ""
+    poll_request: str = ""  # provider name, or "*" for every connected provider
+    refresh_now: bool = False
 
 
 class Monitor:
@@ -233,7 +235,9 @@ class Monitor:
             self.limits.configure(dict(st.accounts), st.limits_refresh)
             self.limits_applied = want
         if st.poll_request:
-            self.limits.poll_now(st.poll_request)
+            names = list(st.accounts) if st.poll_request == "*" else [st.poll_request]
+            for name in names:
+                self.limits.poll_now(name)
             st.poll_request = ""
 
     def close(self) -> None:
@@ -611,6 +615,7 @@ class Painter:
         if st.view == "agents" or (overview and st.layout != "telemetry"):
             keys.append(("p", "pace"))
         keys.append(("1-5", "views"))
+        keys.append(("r", "refresh"))
         if st.view != "fans":
             keys += [("↑↓", "select"), ("/", "filter")]
         else:
@@ -2488,6 +2493,8 @@ def handle_key(state: State, key: int | str) -> bool:
         _change(state, "reset", 1)
     elif ch == "s":
         _change(state, "sort", 1)
+    elif ch == "r":  # resample now, re-read journals/caches, re-ask connected limit providers
+        state.refresh_now, state.poll_request = True, "*"
     elif ch == "/" and state.view != "fans":
         state.editing = True
     elif key == 27:
@@ -2591,6 +2598,10 @@ def run(stdscr, mon: Monitor) -> None:
     next_tick = time.monotonic()
     while True:
         now = time.monotonic()
+        if state.refresh_now:
+            state.refresh_now = False
+            mon.usage.last_poll = 0.0  # next usage tick re-stats caches and price files
+            next_tick = now
         if now >= next_tick:
             mon.tick()
             interval = state.interval_ms / 1000
