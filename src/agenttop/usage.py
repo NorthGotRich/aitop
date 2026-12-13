@@ -24,6 +24,8 @@ BUCKETS = ("claude", "codex", "cursor")
 FILE_POLL = 2.0
 CURSOR_REMERGE = 60.0
 CURSOR_LOOKBACK = timedelta(hours=6, minutes=3)
+HISTORY_EVERY = 600.0  # seconds between 30-day rescans (Tokenwatch's log cache makes unchanged files free)
+HISTORY_DAYS = 31
 HIST_MIN = 60
 
 
@@ -175,6 +177,57 @@ class ModelRow:
 
 
 @dataclass(frozen=True)
+class Block:
+    """Current 5-hour usage block (ccusage/Tokenwatch convention: opens at the clock hour of its first event)."""
+
+    start: float
+    end: float
+    first: float
+    win: Window
+
+    def elapsed_h(self, now: float) -> float:
+        return max(0.0, (now - self.first) / 3600)
+
+    def projected(self, now: float) -> tuple[float, float | None] | None:
+        """(tokens, known USD) at block end at the current average rate; None until 5 minutes of data."""
+        el = self.elapsed_h(now)
+        if el < 5 / 60:
+            return None
+        left = max(0.0, (self.end - now) / 3600)
+        tok = self.win.tokens + self.win.tokens / el * left
+        usd = self.win.known_usd + self.win.known_usd / el * left if self.win.any_priced else None
+        return tok, usd
+
+
+@dataclass(frozen=True)
+class LimitRow:
+    """One plan-limit window as the provider last reported it."""
+
+    provider: str
+    label: str
+    used_pct: float | None
+    resets_at: float | None
+    projected_pct: float | None  # linear projection to the reset (Tokenwatch limit_pace)
+    source: str  # where the reading came from and how old it is
+
+
+def current_block(rows, now: float) -> Block | None:
+    end = None
+    start = first = None
+    members: list = []
+    for r in rows:
+        if end is None or r.ts >= end:
+            local = datetime.fromtimestamp(r.ts).astimezone().replace(minute=0, second=0, microsecond=0)
+            start, first = local.timestamp(), r.ts
+            end = start + 5 * 3600
+            members = []
+        members.append(r)
+    if end is None or now >= end:
+        return None
+    return Block(start, end, first, summarize(members))
+
+
+@dataclass(frozen=True)
 class UsageSnapshot:
     status: str  # "unavailable" | "indexing" | "ready"
     reason: str = ""
@@ -192,6 +245,10 @@ class UsageSnapshot:
     prices: str = "none"  # "loaded" | "none" | "invalid"
     malformed: int = 0
     sources: tuple = ()  # journal sources being watched
+    block: Block | None = None
+    daily: tuple = ()  # (local date, Window) for days before today, oldest first; empty until the first scan
+    limits: tuple = ()  # LimitRow
+    limit_notes: tuple = ()  # (provider, status line) when a provider has no windows
 
 
 class UsageModel:
@@ -258,7 +315,7 @@ class UsageModel:
             status=extra.pop("status", "ready"), total=total, buckets=buckets, history=tuple(hist),
             fresh_history=tuple(fresh_hist), history_start=start, day_start=midnight,
             bucket_history={b: tuple(v) for b, v in bhist.items()},
-            sessions=tuple(sessions), models=tuple(models),
+            sessions=tuple(sessions), models=tuple(models), block=current_block(self.rows, now),
             last_event=self.ts[-1] if self.ts else None, **extra)
 
 
@@ -293,10 +350,49 @@ class UsageService:
         self.journal_version = -1
         self.dirty = True
         self.last_poll = 0.0
+        self.limits: tuple = ()
+        self.limit_notes: tuple = ()
+        self.daily: tuple = ()
+        self.history_limits: dict = {}  # Codex snapshots from older rollouts than the live index covers
 
     def start(self) -> None:
         self.thread = threading.Thread(target=self._run, name="usage", daemon=True)
         self.thread.start()
+        threading.Thread(target=self._history_loop, name="usage-history", daemon=True).start()
+
+    def _history_loop(self) -> None:
+        while not self.stats and not self.stop.is_set():  # wait for setup() and the first file poll (prices, cursor)
+            if self.snapshot.status == "unavailable":
+                return
+            self.stop.wait(0.5)
+        while not self.stop.is_set():
+            try:
+                self.daily, self.history_limits = self.scan_history(self.clock())
+            except Exception:  # noqa: BLE001 - foreign parsers; pace is optional, the live view must keep running
+                pass
+            self.stop.wait(HISTORY_EVERY)
+
+    def scan_history(self, now: float) -> tuple[tuple, dict]:
+        """Per-day totals for the last 30 days before today, read through Tokenwatch's own log cache in memory
+        only: changed files are parsed but the cache file is never written (no LogCache.save)."""
+        tw = self.tw
+        cache = tw.LogCache(tw.log_cache_path())
+        local = datetime.fromtimestamp(now).astimezone()
+        midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+        floor = midnight - timedelta(days=HISTORY_DAYS - 1)
+        limits: dict = {}
+        roots = dict(journal_roots(tw))
+        events = [("claude", e) for e in tw.load_claude(root=roots["claude"], cache=cache)]
+        events += [("codex", e) for e in tw.load_codex(root=roots["codex"], cache=cache, limits_out=limits)]
+        for src in ("omp", "antler"):
+            if roots[src].is_dir():
+                events += [(src, e) for e in tw.load_omp(root=roots[src])]
+        events += [("cursor", e) for e in self.cursor_synced]
+        days: dict = {}
+        for src, ev in events:
+            if floor <= ev.ts < midnight:
+                days.setdefault(ev.ts.astimezone().date(), []).append(to_row(tw, src, ev, self.prices))
+        return tuple((d, summarize(rows)) for d, rows in sorted(days.items())), limits
 
     def close(self) -> None:
         self.stop.set()
@@ -361,6 +457,45 @@ class UsageService:
             self.cursor_merged_at = now
             self.dirty = True
         self.stats = cur
+        self.limits, self.limit_notes = self.read_limits(now)
+
+    def read_limits(self, now: float) -> tuple[tuple, tuple]:
+        """Plan-limit windows from local files only: Claude statusline cache, Codex rollout logs, Cursor summary
+        cache. Nothing here contacts a provider (`cookie=None`, `sync=False`)."""
+        tw = self.tw
+        nowdt = datetime.fromtimestamp(now, timezone.utc)
+        readers = []
+        if hasattr(tw, "_claude_limits") and hasattr(tw, "load_claude_limits"):
+            readers.append(lambda: tw._claude_limits(tw.load_claude_limits(), nowdt))
+        if hasattr(tw, "_codex_limits") and self.indexer is not None:
+            def codex():
+                snaps = dict(self.history_limits)
+                for lid, snap in self.indexer.codex_limits().items():
+                    if lid not in snaps or snap["ts"] > snaps[lid]["ts"]:
+                        snaps[lid] = snap
+                return tw._codex_limits(snaps, nowdt)
+            readers.append(codex)
+        if hasattr(tw, "_cursor_limits") and hasattr(tw, "cursor_summary_load"):
+            readers.append(lambda: tw._cursor_limits(tw.cursor_summary_load(cookie=None, sync=False, warn=False), nowdt))
+        rows, notes = [], []
+        for read in readers:
+            try:
+                pl = read()
+            except Exception:  # noqa: BLE001 - foreign module; a bad cache must not break the monitor
+                continue
+            if not pl.windows:
+                notes.append((pl.provider, pl.status))
+            for w in pl.windows:
+                pace = None
+                if hasattr(tw, "limit_pace"):
+                    try:
+                        pace = tw.limit_pace(w, nowdt)
+                    except Exception:  # noqa: BLE001
+                        pace = None
+                rows.append(LimitRow(pl.provider, w.label, w.used_pct,
+                                     w.resets_at.timestamp() if w.resets_at else None,
+                                     pace[0] if pace else None, pl.status))
+        return tuple(rows), tuple(notes)
 
     def tick(self) -> None:
         now = self.clock()
@@ -378,5 +513,6 @@ class UsageService:
         cache = self.stats.get("cache")
         self.snapshot = self.model.snapshot(
             now, status="indexing" if self.indexer.indexing else "ready",
+            limits=self.limits, limit_notes=self.limit_notes, daily=self.daily,
             cursor_age=(now - cache[2] / 1e9) if cache else None, prices=self.price_state,
             malformed=self.indexer.malformed(), sources=tuple(s for s, r in self.indexer.roots if os.path.isdir(r)))

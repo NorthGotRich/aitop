@@ -9,6 +9,7 @@ import textwrap
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 
 from . import config
 from . import layout as L
@@ -68,6 +69,18 @@ OPTION_HELP = {
     "sort": "Rank processes by CPU or by resident memory. A process using several cores can exceed 100% CPU.",
 }
 BUCKET_COLOR = {"claude": 209, "codex": 75, "cursor": 141}
+
+
+def fmt_dur(sec: float) -> str:
+    """Time until a reset: 42m, 3h05m, 6d16h."""
+    m = max(0, int(sec // 60))
+    if m < 60:
+        return f"{m}m"
+    if m < 1440:
+        return f"{m // 60}h{m % 60:02d}m"
+    return f"{m // 1440}d{m % 1440 // 60}h"
+
+
 SENSOR_SEC = 2.0
 HELP = [
     ("Keys", ""),
@@ -709,8 +722,132 @@ class Painter:
     def view_usage(self) -> None:
         w, h = self.cv.w, self.height
         bh = max(8, min(14, h // 2 - 2))
-        self.burn_box(1, 0, w, bh)
-        self.usage_table(bh + 1, 0, w, h - bh)
+        if w >= 110:  # limits beside the burn graph
+            lw = min(58, w // 3)
+            self.burn_box(1, 0, w - lw, bh)
+            self.limits_box(1, w - lw, lw, bh)
+            self.usage_table(bh + 1, 0, w, h - bh)
+        else:
+            need = 9 + len(self.usage.limits) + len(self.usage.limit_notes)
+            lh = min(need, max(0, h - bh - 8))
+            self.burn_box(1, 0, w, bh)
+            if lh >= 4:
+                self.limits_box(bh + 1, 0, w, lh)
+            self.usage_table(bh + 1 + (lh if lh >= 4 else 0), 0, w, h - bh - (lh if lh >= 4 else 0))
+
+    def limits_box(self, y: int, x: int, w: int, h: int) -> None:
+        """Current 5-hour block with projection, then each plan-limit window the providers last reported."""
+        cv, u = self.cv, self.usage
+        box(cv, y, x, w, h, "Pace & limits", title_color=R.GREEN)
+        ix, iw, yy, end = x + 2, w - 4, y + 1, y + h - 1
+        b = u.block
+        if b is None:
+            cv.put(yy, ix, "5h block  no usage in the last 5 hours", R.DIM)
+            yy += 1
+        else:
+            span = f"{time.strftime('%H:%M', time.localtime(b.start))}–{time.strftime('%H:%M', time.localtime(b.end))}"
+            left = fmt_dur(b.end - self.now)
+            cv.put(yy, ix, "5h block", R.CYAN, True)
+            cv.put(yy, ix + 9, span, R.MAIN)
+            right = f"{left} left"
+            cv.put(yy, ix + iw - cells(right), right, R.DIM)
+            yy += 1
+            done = min(1.0, max(0.0, (self.now - b.start) / (b.end - b.start)))
+            if yy < end:
+                meter(cv, yy, ix, iw, done, "tok")
+                yy += 1
+            proj = b.projected(self.now)
+            if yy < end:
+                now_txt = f"{fmt_tok(b.win.tokens)} tok  {self._usd(b.win)}"
+                cv.put(yy, ix, now_txt, R.MAIN, True)
+                if proj:
+                    end_txt = f"end ≈ {fmt_tok(proj[0])}" + (f"  {fmt_usd(proj[1])}" if proj[1] is not None else "")
+                    if cells(now_txt) + cells(end_txt) + 2 <= iw:
+                        cv.put(yy, ix + iw - cells(end_txt), end_txt, R.AMBER)
+                yy += 1
+        yy = self._pace_rows(yy, ix, iw, end)
+        if yy < end:
+            cv.put(yy, ix - 1, "─" * (iw + 2), R.FAINT)
+            cv.put(yy, ix, " plan limits ", R.DIM)
+            yy += 1
+        name_w, label_w = 7, min(18, max(6, iw // 4))
+        tail_w = 18
+        bar_w = iw - name_w - label_w - tail_w - 2
+        for r in u.limits:
+            if yy >= end:
+                break
+            color = BUCKET_COLOR.get(r.provider, R.MAIN)
+            cv.put(yy, ix, r.provider, color, True)
+            cv.put(yy, ix + name_w, clip(r.label, label_w - 1), R.MAIN)
+            bx = ix + name_w + label_w
+            if r.used_pct is None:
+                cv.put(yy, bx, clip("reset since last reading", iw - name_w - label_w), R.DIM)
+                yy += 1
+                continue
+            pct = r.used_pct / 100
+            if bar_w >= 4:
+                meter(cv, yy, bx, bar_w, pct, "temp")
+                bx += bar_w + 1
+            cv.put(yy, bx, f"{r.used_pct:3.0f}%", R.grad("temp", pct), True)
+            tail = ""
+            if r.projected_pct is not None:
+                tail += f"→{r.projected_pct:.0f}% "
+            if r.resets_at:
+                tail += fmt_dur(r.resets_at - self.now)
+            cv.put(yy, ix + iw - cells(tail), tail, R.RED if (r.projected_pct or 0) >= 100 else R.DIM)
+            yy += 1
+        for prov, status in u.limit_notes:
+            if yy >= end:
+                break
+            cv.put(yy, ix, prov, BUCKET_COLOR.get(prov, R.MAIN), True)
+            cv.put(yy, ix + name_w, clip(status, iw - name_w), R.DIM)
+            yy += 1
+        if not u.limits and not u.limit_notes and yy < end:
+            cv.put(yy, ix, "no limit data", R.DIM)
+
+    def _pace_rows(self, yy: int, ix: int, iw: int, end: int) -> int:
+        """Daily pace from the 30-day history scan: averages, month-to-date with a linear projection, and a
+        per-day spend spark ending today."""
+        cv, u = self.cv, self.usage
+        if u.total is None or yy >= end:
+            return yy
+        if not u.daily:
+            cv.put(yy, ix, "pace     scanning 30-day history…", R.DIM)
+            return yy + 1
+        local = datetime.fromtimestamp(self.now).astimezone()
+        today = local.date()
+        days = dict(u.daily)
+        priced = any(w.any_priced for w in days.values()) or u.total.today.any_priced
+        value = (lambda w: w.known_usd) if priced else (lambda w: w.tokens)
+        show = fmt_usd if priced else fmt_tok
+
+        def avg(n):
+            return sum(value(w) for d, w in days.items() if (today - d).days <= n) / n
+
+        cv.put(yy, ix, "pace", R.CYAN, True)
+        line = f"today {show(value(u.total.today))}  7d {show(avg(7))}/d  30d {show(avg(30))}/d"
+        cv.put(yy, ix + 9, clip(line, iw - 9), R.MAIN)
+        yy += 1
+        if yy < end:
+            month_start = local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            nxt = (month_start + timedelta(days=32)).replace(day=1)
+            mtd = value(u.total.today) + sum(value(w) for d, w in days.items() if d >= month_start.date())
+            elapsed = (self.now - month_start.timestamp()) / 86400
+            total_days = (nxt - month_start).days
+            cv.put(yy, ix, "month", R.CYAN, True)
+            txt = f"{show(mtd)} so far"
+            if elapsed >= 1:
+                txt += f"  →  {show(mtd / elapsed * total_days)} by {(nxt - timedelta(days=1)):%b %d}"
+            cv.put(yy, ix + 9, clip(txt, iw - 9), R.MAIN)
+            yy += 1
+        if yy < end:
+            series = [value(days[d]) if (d := today - timedelta(days=k)) in days else 0.0 for k in range(29, 0, -1)]
+            series.append(value(u.total.today))
+            sw = min(iw - 9, len(series))
+            cv.put(yy, ix, "30 days", R.DIM)
+            spark(cv, yy, ix + iw - sw, sw, series[-sw:], max(series) or 1, "tok")
+            yy += 1
+        return yy
 
     # ---------------------------------------------------------------- cpu
     def header_tags(self, y: int, x: int, w: int) -> None:
@@ -1285,8 +1422,23 @@ class Painter:
         last = fmt_age(self.now - u.last_event) if u.last_event else "—"
         priced = f"{1 - t.today.unpriced_share:.0%} priced" if t.today.tokens else f"prices {u.prices}"
         foot = f"last {last} · {priced}" + (f" · cursor {fmt_age(u.cursor_age)}" if u.cursor_age is not None else "")
-        items = [("row", r) for r in rows] + [("sep", None)] + [("prov", p) for p in prov] + [("foot", foot)]
-        prio = {"row": lambda r: r[0], "sep": lambda _: 5, "prov": lambda p: p[0], "foot": lambda _: 4}
+        extra = []  # (priority, text, color)
+        b = u.block
+        if b is not None:
+            proj = b.projected(self.now)
+            txt = f"5h block {fmt_dur(b.end - self.now)} left · {self._usd(b.win)}"
+            if proj and proj[1] is not None:
+                txt += f" → {fmt_usd(proj[1])}"
+            extra.append((3, txt, R.AMBER))
+        lim = [r for r in u.limits if r.used_pct is not None]
+        if lim:
+            txt = " · ".join(f"{r.provider} {r.label.split(' (')[0]} {r.used_pct:.0f}%" for r in lim)
+            hot = max(r.used_pct for r in lim) / 100
+            extra.append((6, "limits " + txt, R.grad("temp", hot)))
+        items = ([("row", r) for r in rows] + [("ext", e) for e in extra] + [("sep", None)]
+                 + [("prov", p) for p in prov] + [("foot", foot)])
+        prio = {"row": lambda r: r[0], "sep": lambda _: 5, "prov": lambda p: p[0], "foot": lambda _: 4,
+                "ext": lambda e: e[0]}
         if compact:
             h = min(h, 5)
         keep = sorted(range(len(items)), key=lambda i: (prio[items[i][0]](items[i][1]), i))[:h]
@@ -1317,6 +1469,8 @@ class Painter:
                         cv.put(yy, x + 7 + k, "■", BUCKET_COLOR[b] if k < round(share * bw) else R.FAINT)
                     cv.put(yy, x + 7 + bw + 1, f"{share:3.0%}", R.DIM)
                     cv.put(yy, x + w - cells(tail), tail, R.MAIN if bb.m5.tokens else R.DIM)
+            elif kind == "ext":
+                cv.put(yy, x, clip(data[1], w), data[2])
             else:
                 cv.put(yy, x, clip(data, w), R.DIM)
             yy += 1

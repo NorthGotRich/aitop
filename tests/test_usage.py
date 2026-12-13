@@ -148,6 +148,22 @@ class JournalTest(unittest.TestCase):
         ix.update_path(str(p))
         self.assertEqual(self.events(ix), [])
 
+    def test_codex_rate_limits_match_tokenwatch(self):
+        lines = codex_lines(self.t0, [(100, 0, 10), (200, 0, 20)])
+        resets = int((NOW + timedelta(hours=3)).timestamp())
+        for i, pct in enumerate((12.0, 34.5)):
+            lines.append(json.dumps({"type": "event_msg", "timestamp": iso(self.t0 + timedelta(seconds=10 + i)),
+                                     "payload": {"type": "token_count", "rate_limits": {
+                                         "primary": {"used_percent": pct, "window_minutes": 300, "resets_at": resets},
+                                         "plan_type": "plus"}}}))
+        write(self.codex / "2026" / "rollout-l.jsonl", lines)
+        ix = self.indexer()
+        ix.reconcile()
+        expected = {}
+        TW.load_codex(root=self.codex, limits_out=expected)
+        self.assertEqual(ix.codex_limits(), expected)
+        self.assertEqual(ix.codex_limits()["codex"]["rl"]["primary"]["used_percent"], 34.5)  # newest wins
+
     def test_codex_counter_reset_and_compressed_duplicate(self):
         from compression import zstd
 
@@ -203,6 +219,21 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(s.total.today.tokens, 1000)  # yesterday 23:57 excluded, 1 h window includes it
         self.assertEqual(s.total.h1.tokens, 3000)
         self.assertEqual(s.total.m5.tokens, 1000)
+
+    def test_five_hour_block_boundaries_and_projection(self):
+        from agenttop.usage import current_block
+
+        day = datetime(2026, 12, 12).astimezone()
+        at = lambda h, m=0: (day + timedelta(hours=h, minutes=m)).timestamp()  # noqa: E731
+        rows = [row(at(10, 20)), row(at(12)), row(at(15, 30))]
+        b = current_block(rows, at(16))
+        self.assertEqual((b.start, b.end, b.win.tokens), (at(15), at(20), 1000))  # 15:30 falls past 10:00+5h
+        b = current_block(rows[:2], at(14))
+        self.assertEqual((b.start, b.win.tokens), (at(10), 2000))
+        tok, usd = b.projected(at(14))
+        self.assertAlmostEqual(tok, 2000 + 2000 / (220 / 60) * 1)  # average rate since first event, 1 h left
+        self.assertIsNone(usd)  # nothing priced
+        self.assertIsNone(current_block(rows[:2], at(15)))  # block over, nothing newer
 
     @unittest.skipIf(TW is None, "Tokenwatch unavailable")
     def test_priced_example_and_partial(self):

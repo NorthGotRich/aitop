@@ -28,11 +28,14 @@ NEEDLES = {
 }
 
 
+BLOCK_LOOKBACK = timedelta(hours=10)  # enough history to place the current 5-hour block's start
+
+
 def window_floor(now: datetime) -> datetime:
-    """Oldest timestamp any window needs: min(local midnight, now - 1 h)."""
+    """Oldest timestamp any window needs: min(local midnight, start of the 5-hour block lookback)."""
     local = now.astimezone()
     midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
-    return min(midnight, local - timedelta(hours=1))
+    return min(midnight, local - BLOCK_LOOKBACK)
 
 
 @dataclass
@@ -58,6 +61,7 @@ class FileState:
     prev: dict | None = None
     seen_meta: bool = False
     malformed: int = 0
+    limits: dict = field(default_factory=dict)  # Codex: newest rate_limits snapshot per limit id
 
 
 class JournalIndexer:
@@ -233,6 +237,7 @@ class JournalIndexer:
         floor = window_floor(self.now())
         if parsed is not None:
             fs.events = [replace(e, cwd=None) for e in parsed[0] if e.ts >= floor]
+            fs.limits = dict(parsed[1].get("limits") or {})
         with self.lock:
             self.files[path] = fs
             self.version += 1
@@ -351,6 +356,11 @@ class JournalIndexer:
             return False
         if kind != "event_msg" or p.get("type") != "token_count":
             return False
+        rl, rts = p.get("rate_limits"), tw.parse_ts(d.get("timestamp"))
+        if isinstance(rl, dict) and rts is not None:  # Codex logs its own plan-limit usage on every response
+            lid = str(rl.get("limit_id") or "codex")
+            if lid not in fs.limits or rts >= fs.limits[lid]["ts"]:
+                fs.limits[lid] = {"ts": rts, "rl": rl}
         info = p.get("info")
         if not isinstance(info, dict) or not isinstance(info.get("total_token_usage"), dict):
             return False
@@ -410,6 +420,17 @@ class JournalIndexer:
         out.sort(key=lambda r: r[1].ts)
         self._flat = (version, out)
         return self._flat
+
+    def codex_limits(self) -> dict:
+        """Newest Codex rate-limit snapshot per limit id across indexed rollouts."""
+        out: dict = {}
+        with self.lock:
+            files = list(self.files.values())
+        for fs in files:
+            for lid, snap in fs.limits.items():
+                if lid not in out or snap["ts"] > out[lid]["ts"]:
+                    out[lid] = snap
+        return out
 
     def malformed(self) -> int:
         with self.lock:
