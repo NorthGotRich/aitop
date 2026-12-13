@@ -161,7 +161,9 @@ class Session:
     model: str
     key: str
     last: float
-    tokens: int
+    m5: Window
+    h1: Window
+    history: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -225,11 +227,22 @@ class UsageModel:
                 hist[i] += r.total
                 if r.bucket in bhist:
                     bhist[r.bucket][i] += r.total
-        sess: dict[tuple, Session] = {}
+        # Unidentified events count toward provider totals, not a fake session.
+        grouped: dict[tuple[str, str, str], list[Row]] = {}
         for r in h1:
-            k = (r.bucket, r.source, r.session)
-            s = sess.get(k)
-            sess[k] = Session(r.bucket, r.source, r.model, short_key(r.session), r.ts, (s.tokens if s else 0) + r.total)
+            if r.session:
+                grouped.setdefault((r.bucket, r.source, r.session), []).append(r)
+        sessions = []
+        for key, events in sorted(grouped.items(), key=lambda item: item[1][-1].ts, reverse=True)[:20]:
+            bucket, source, session = key
+            last = events[-1]
+            minutes = [0] * HIST_MIN
+            for event in events:
+                i = int((event.ts - start) // 60)
+                if 0 <= i < HIST_MIN:
+                    minutes[i] += event.total
+            sessions.append(Session(bucket, source, last.model, short_key(session), last.ts,
+                                    summarize(r for r in events if r.ts >= now - 300), summarize(events), tuple(minutes)))
         groups: dict[tuple, list[Row]] = {}
         for r in today:
             groups.setdefault((r.bucket, r.model), []).append(r)
@@ -238,7 +251,7 @@ class UsageModel:
         return UsageSnapshot(
             status=extra.pop("status", "ready"), total=total, buckets=buckets, history=tuple(hist),
             bucket_history={b: tuple(v) for b, v in bhist.items()},
-            sessions=tuple(sorted(sess.values(), key=lambda s: -s.last)[:20]), models=tuple(models),
+            sessions=tuple(sessions), models=tuple(models),
             last_event=self.ts[-1] if self.ts else None, **extra)
 
 

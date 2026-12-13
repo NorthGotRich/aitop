@@ -225,6 +225,22 @@ class ModelTest(unittest.TestCase):
         self.assertAlmostEqual(s.total.m5.known_usd, 0.0028)  # unpriced never adds $0 as if known
         self.assertAlmostEqual(s.total.m5.unpriced_share, 0.5)
 
+    def test_session_pace_partial_cost_and_anonymous_usage(self):
+        model = UsageModel()
+        model.set_rows([row(600, rep=0.25), row(900, est=0.10, fresh=200),
+                        row(920, model="new"), row(990, session="")])
+        snapshot = model.snapshot(1000)
+        session, = snapshot.sessions
+        self.assertEqual(session.model, "new")
+        self.assertEqual(session.m5.tokens / 5, 400)
+        self.assertEqual(session.m5.fresh, 1200)
+        self.assertEqual(session.m5.unpriced_share, 0.5)
+        self.assertAlmostEqual(session.m5.known_usd * 12, 1.2)
+        self.assertAlmostEqual(session.h1.known_usd, 0.35)
+        self.assertEqual(sum(session.history), 3000)
+        self.assertEqual(snapshot.total.h1.tokens, 4000)
+        self.assertEqual(model.snapshot(1300).sessions[0].m5.tokens, 0)
+
     def test_unpriced_only_shows_no_rate(self):
         m = UsageModel()
         m.set_rows([row(1000.0)])

@@ -10,12 +10,16 @@ import math
 import struct
 import time
 from ctypes import POINTER, byref, c_char_p, c_int32, c_size_t, c_uint32, c_void_p
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 KERNEL_INDEX_SMC = 2
 CMD_READ_KEYINFO = 9
 CMD_READ_INDEX = 8
 TEMP_GROUPS = {"cpu": ("Tp", "Te"), "gpu": ("Tg",)}  # Apple Silicon die sensors: perf/eff cores, GPU
+GPU_KEYS = {  # IOAccelerator PerformanceStatistics; missing fields are simply absent
+    "device": b"Device Utilization %", "renderer": b"Renderer Utilization %", "tiler": b"Tiler Utilization %",
+    "used_mem": b"In use system memory", "alloc_mem": b"Alloc system memory",
+}
 CMD_READ_BYTES = 5
 STRUCT_SIZE = 80
 RETRY_SEC = 60.0
@@ -116,7 +120,7 @@ class Transport:
         self.conn = 0
         self.accel = 0
         self._k_perf = cf.CFStringCreateWithCString(None, b"PerformanceStatistics", CF_STRING_UTF8)
-        self._k_util = cf.CFStringCreateWithCString(None, b"Device Utilization %", CF_STRING_UTF8)
+        self._k_stats = {name: cf.CFStringCreateWithCString(None, key, CF_STRING_UTF8) for name, key in GPU_KEYS.items()}
 
     # SMC ---------------------------------------------------------------
     def open(self) -> str | None:
@@ -148,7 +152,8 @@ class Transport:
             self.conn = 0
 
     # GPU ---------------------------------------------------------------
-    def gpu_util(self) -> float | None:
+    def gpu_stats(self) -> dict[str, float]:
+        """Numeric PerformanceStatistics fields that this accelerator reports."""
         if not self.accel:
             it = c_uint32(0)
             if self.iokit.IOServiceGetMatchingServices(0, self.iokit.IOServiceMatching(b"IOAccelerator"), byref(it)) != 0:
@@ -158,23 +163,26 @@ class Transport:
                 self.iokit.IOObjectRelease(extra)
             self.iokit.IOObjectRelease(it.value)
             if not self.accel:
-                return None
+                return {}
         cf = self.cf
         perf = self.iokit.IORegistryEntryCreateCFProperty(self.accel, self._k_perf, None, 0)
         if not perf:
             self.iokit.IOObjectRelease(self.accel)
             self.accel = 0
-            return None
+            return {}
+        out: dict[str, float] = {}
         try:
             if cf.CFGetTypeID(perf) != cf.CFDictionaryGetTypeID():
-                return None
-            num = cf.CFDictionaryGetValue(perf, self._k_util)  # borrowed reference
-            if not num or cf.CFGetTypeID(num) != cf.CFNumberGetTypeID():
-                return None
-            v = ctypes.c_double(0)
-            if not cf.CFNumberGetValue(num, CF_NUMBER_FLOAT64, byref(v)):
-                return None
-            return v.value if 0 <= v.value <= 100 else None
+                return {}
+            for name, key in self._k_stats.items():
+                num = cf.CFDictionaryGetValue(perf, key)  # borrowed reference
+                if not num or cf.CFGetTypeID(num) != cf.CFNumberGetTypeID():
+                    continue
+                v = ctypes.c_double(0)
+                if cf.CFNumberGetValue(num, CF_NUMBER_FLOAT64, byref(v)) and math.isfinite(v.value) and v.value >= 0:
+                    if name.endswith("_mem") or v.value <= 100:
+                        out[name] = v.value
+            return out
         finally:
             cf.CFRelease(perf)
 
@@ -183,10 +191,10 @@ class Transport:
         if self.accel:
             self.iokit.IOObjectRelease(self.accel)
             self.accel = 0
-        for ref in (self._k_perf, self._k_util):
+        for ref in (self._k_perf, *self._k_stats.values()):
             if ref:
                 self.cf.CFRelease(ref)
-        self._k_perf = self._k_util = None
+        self._k_perf, self._k_stats = None, {}
 
 
 class SMC:
@@ -241,6 +249,9 @@ class FanState:
     status: str  # "ok" | "no fans" | "unavailable"
     rpms: tuple[float | None, ...] = ()
     reason: str = ""
+    minimum: tuple[float | None, ...] = ()  # F{i}Mn, rated floor
+    maximum: tuple[float | None, ...] = ()  # F{i}Mx, rated ceiling
+    target: tuple[float | None, ...] = ()  # F{i}Tg, speed macOS is steering toward
 
 
 @dataclass(frozen=True)
@@ -257,6 +268,7 @@ class SensorSnapshot:
     gpu: float | None
     temps: Temps = Temps()
     power: float | None = None  # system total watts (SMC PSTR)
+    gpu_detail: dict = field(default_factory=dict)  # renderer/tiler %, used/alloc memory bytes
 
 
 class MacSensors:
@@ -268,6 +280,7 @@ class MacSensors:
         self._own = transport is None
         self.smc: SMC | None = None
         self.fan_count: int | None = None
+        self.fan_limits: dict[int, tuple[float | None, float | None]] = {}
         self.temp_keys: dict[str, list[str]] | None = None
         self.last_fail = -math.inf
         self.fail_reason = ""
@@ -301,6 +314,7 @@ class MacSensors:
     def _drop(self, reason: str) -> None:
         self.fail_reason, self.last_fail = reason, self.clock()
         self.fan_count = None
+        self.fan_limits = {}
         self.temp_keys = None
         self.smc = None
         if self._t is not None:
@@ -322,6 +336,7 @@ class MacSensors:
         if self.fan_count == 0:
             return FanState("no fans")
         rpms: list[float | None] = []
+        targets: list[float | None] = []
         errors: list[str] = []
         for i in range(min(self.fan_count, 8)):
             try:
@@ -329,9 +344,21 @@ class MacSensors:
             except SMCError as e:
                 rpms.append(None)
                 errors.append(e.reason)
+            targets.append(self._optional(f"F{i}Tg"))
+            if i not in self.fan_limits:  # rated limits do not change while connected
+                self.fan_limits[i] = (self._optional(f"F{i}Mn"), self._optional(f"F{i}Mx"))
         if all(r is None for r in rpms):
             return FanState("unavailable", tuple(rpms), errors[0] if errors else "no reading")
-        return FanState("ok", tuple(rpms))
+        n = len(rpms)
+        return FanState("ok", tuple(rpms), minimum=tuple(self.fan_limits[i][0] for i in range(n)),
+                        maximum=tuple(self.fan_limits[i][1] for i in range(n)), target=tuple(targets))
+
+    def _optional(self, key: str) -> float | None:
+        assert self.smc is not None
+        try:
+            return self.smc.read(key)
+        except SMCError:
+            return None
 
     def _discover_temps(self) -> dict[str, list[str]]:
         """Enumerate SMC keys once per connection; keep `flt ` die sensors with plausible values."""
@@ -375,14 +402,14 @@ class MacSensors:
         return Temps(sum(cpu) / len(cpu) if cpu else None, max(cpu) if cpu else None,
                      sum(gpu) / len(gpu) if gpu else None)
 
-    def gpu(self) -> float | None:
+    def gpu(self) -> dict[str, float]:
         t = self._transport()
-        if t is None or not hasattr(t, "gpu_util"):
-            return None
+        if t is None or not hasattr(t, "gpu_stats"):
+            return {}
         try:
-            return t.gpu_util()
+            return t.gpu_stats()
         except (OSError, ValueError):
-            return None
+            return {}
 
     def power(self) -> float | None:
         if self.smc is None:
@@ -395,7 +422,8 @@ class MacSensors:
 
     def sample(self) -> SensorSnapshot:
         fans = self.fans()
-        return SensorSnapshot(self.clock(), fans, self.gpu(), self.temps(), self.power())
+        gpu = self.gpu()
+        return SensorSnapshot(self.clock(), fans, gpu.get("device"), self.temps(), self.power(), gpu)
 
     def close(self) -> None:
         if self._t is not None and self._own:

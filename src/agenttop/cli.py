@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import curses
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -30,7 +31,16 @@ def main(argv=None) -> int:
             size = shutil.get_terminal_size((120, 40))
             print(once(mon, size.columns, size.lines - 1))
         else:
-            curses.wrapper(run, mon)
+            # macOS curses sends only the low byte of repeated wide glyphs
+            # with Ghostty's REP capability. Its stock xterm entry omits REP.
+            term = os.environ.get("TERM")
+            if sys.platform == "darwin" and term == "xterm-ghostty":
+                os.environ["TERM"] = "xterm-256color"
+            try:
+                curses.wrapper(run, mon)
+            finally:
+                if term == "xterm-ghostty":
+                    os.environ["TERM"] = term
     except KeyboardInterrupt:
         pass
     finally:

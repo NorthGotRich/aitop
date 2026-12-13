@@ -7,7 +7,7 @@ import unicodedata
 from wcwidth import wcwidth
 
 # ------------------------------------------------------------------ theme (xterm-256 indices)
-BORDER = 240
+BORDER = 244
 TITLE = 255
 HOTKEY = 210
 MAIN = 252
@@ -29,6 +29,18 @@ GRADIENTS = {
     "disk": (58, 64, 70, 106, 142, 178, 214),
     "tok": (94, 130, 136, 172, 178, 208, 214, 220, 227),
     "temp": (37, 43, 79, 115, 186, 221, 215, 209, 203, 196),
+}
+
+
+# Map semantic accents and graph ramps together, retaining status colors.
+THEMES = {
+    "Default": {},
+    "Glacier": {**dict.fromkeys((30, 36, 37), 31), 43: 38, CYAN: 81, 80: 117, 116: 153,
+                151: 159, 186: 195, HOTKEY: 147, BORDER: 67, SELECT_BG: 24, FAINT: 60},
+    "Ember": {30: 94, 36: 130, 37: 166, 43: 172, CYAN: 214, 80: 215, 116: 216,
+              151: 222, 186: 223, HOTKEY: 209, BORDER: 137, SELECT_BG: 52, FAINT: 95},
+    "Orchid": {30: 54, 36: 91, 37: 97, 43: 134, CYAN: 177, 80: 183, 116: 189,
+               151: 225, 186: 224, HOTKEY: 219, BORDER: 103, SELECT_BG: 53, FAINT: 60},
 }
 
 
@@ -157,15 +169,13 @@ class Canvas:
 ASCII_MAP = {
     "─": "-", "│": "|", "┌": "+", "┐": "+", "└": "+", "┘": "+", "├": "+", "┤": "+", "┬": "+", "┴": "+",
     "■": "#", "▲": "^", "▼": "v", "…": "~", "·": ".", "°": "o", "↑": "^", "↓": "v", "█": "#", "▏": "|",
-    "¹": "1", "²": "2", "³": "3", "⁴": "4", "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9", "⁰": "0",
+    "—": "-", "−": "-", "×": "x", "Σ": "T",
 }
-
-SUPER = "⁰¹²³⁴⁵⁶⁷⁸⁹"
 
 
 def box(cv: Canvas, y: int, x: int, w: int, h: int, title: str = "", key: str = "", right: str = "",
         color: int = BORDER, title_color: int = TITLE) -> None:
-    """Thin rounded-free box with btop-style `┐¹title┌` tab in the top border."""
+    """Keep the title and optional status separated by a visible rule."""
     if w < 2 or h < 2:
         return
     cv.put(y, x, "┌" + "─" * (w - 2) + "┐", color)
@@ -173,28 +183,17 @@ def box(cv: Canvas, y: int, x: int, w: int, h: int, title: str = "", key: str = 
         cv.put(y + r, x, "│", color)
         cv.put(y + r, x + w - 1, "│", color)
     cv.put(y + h - 1, x, "└" + "─" * (w - 2) + "┘", color)
+    start = x + 2
     if title:
-        tab = 1 + (1 if key else 0) + cells(title)
-        if tab + 4 <= w:
-            cx = x + 2
-            cv.put(y, cx, "┐", color)
-            cx += 1
-            if key:
-                cv.put(y, cx, SUPER[int(key)] if key.isdigit() else key, HOTKEY, True)
-                cx += 1
-            cv.put(y, cx, title, title_color, True)
-            cx += cells(title)
-            cv.put(y, cx, "┌", color)
-    if right:
-        tag(cv, y, x + w - 2 - cells(right) - 2, right, color)
+        if key:
+            start += cv.put(y, start, f" {key}", HOTKEY, True)
+        start += cv.put(y, start, f" {title} ", title_color, True, x + w - 2 - start)
+    if right and x + w - cells(right) - 4 > start:
+        tag(cv, y, x + w - 4 - cells(right), right)
 
 
-def tag(cv: Canvas, y: int, x: int, text: str, color: int = BORDER, fg: int = MAIN, bold: bool = False) -> int:
-    """`┐text┌` label set into a horizontal border; returns its width."""
-    cv.put(y, x, "┐", color)
-    cv.put(y, x + 1, text, fg, bold)
-    cv.put(y, x + 1 + cells(text), "┌", color)
-    return cells(text) + 2
+def tag(cv: Canvas, y: int, x: int, text: str, fg: int = MAIN, bold: bool = False) -> int:
+    return cv.put(y, x, f" {text} ", fg, bold)
 
 
 # ------------------------------------------------------------------ graphs
@@ -213,14 +212,42 @@ def _dots(n: int, order) -> int:
     return v
 
 
+def time_axis(cv: Canvas, y: int, x: int, w: int, span: int, times=None) -> None:
+    """Label sample positions using real timestamps, even across cadence changes."""
+    if span <= 0 or w < 9:
+        return
+    cv.put(y, x, ("─" if times else " ") * w, BORDER)
+    cv.put(y, x + w - 3, "now", MAIN)
+    divisions = 4 if w >= 36 else 2 if w >= 18 else 1
+    for i in range(divisions):
+        offset = span - i * span // divisions
+        if times:
+            first = times[-offset]
+            if first is None or offset == 1:
+                continue
+            seconds = times[-1] - first
+            label = f"−{seconds:.1f}s" if seconds < 10 else f"−{seconds:.0f}s"
+        else:
+            label = f"−{offset}m"
+        if i and span < divisions:
+            break
+        col = max(0, i * w // divisions - len(label) // 2)
+        if col + len(label) < w - 3:
+            cv.put(y, x + col, label, DIM)
+
+
 def graph(cv: Canvas, y: int, x: int, w: int, h: int, values, top: float, gradient: str, mirror: bool = False,
           floor_dot: bool = True) -> None:
-    """Braille area graph: two samples per column, newest at the right. `None` samples stay blank."""
+    """Fit up to two samples per column, newest at the right. Gaps remain blank."""
     if w <= 0 or h <= 0:
         return
     need = w * 2
-    vals = list(values)[-need:]
-    vals = [None] * (need - len(vals)) + vals
+    vals = values[-need:]
+    if not vals:
+        return
+    # Fit the observed window to the plot, without inventing a zero history.
+    if len(vals) < need:
+        vals = [vals[i * len(vals) // need] for i in range(need)]
     dots_h = h * 4
     hs = []
     for v in vals:
@@ -238,26 +265,52 @@ def graph(cv: Canvas, y: int, x: int, w: int, h: int, values, top: float, gradie
             na = a - row * 4 if a >= 0 else 0
             nb = b - row * 4 if b >= 0 else 0
             if na <= 0 and nb <= 0:
-                continue
+                break
             if cv.unicode:
                 bits = (_dots(na, DOWN_L) | _dots(nb, DOWN_R)) if mirror else (_dots(na, UP_L) | _dots(nb, UP_R))
                 ch = chr(0x2800 + bits)
             else:
                 ch = ASCII_LEVELS[min(3, max(na, nb, 0))] if max(na, nb) < 4 else "#"
             yy = y + row if mirror else y + h - 1 - row
-            cv.put(yy, x + col, ch, grad(gradient, (row + 0.5) / h))
+            level = (row + 0.5) / h
+            if h >= 4 and max(na, nb) <= 4:
+                level = min(1, level + 0.18)  # distinguish the leading edge from the fill
+            cv.put(yy, x + col, ch, grad(gradient, level))
+
+
+def recolor(cv: Canvas, y: int, x: int, w: int, h: int, values, top: float, color: int) -> None:
+    """Tint the fully filled cells below `values` (a component of an already drawn area graph)."""
+    if w <= 0 or h <= 0 or top <= 0:
+        return
+    vals = values[-w * 2:]
+    if not vals:
+        return
+    if len(vals) < w * 2:
+        vals = [vals[i * len(vals) // (w * 2)] for i in range(w * 2)]
+    for col in range(w):
+        pair = [v for v in vals[col * 2:col * 2 + 2] if v is not None]
+        if len(pair) < 2:
+            continue
+        full = int(min(pair) / top * h * 4) // 4  # whole cells only; partial cells keep the total's color
+        for row in range(min(full, h)):
+            yy, xx = y + h - 1 - row, x + col
+            if cv.ch[yy][xx] != " ":
+                cv.st[yy][xx] = (color, False, cv.st[yy][xx][2])
 
 
 def spark(cv: Canvas, y: int, x: int, w: int, values, top: float, gradient: str) -> None:
     """One-row braille sparkline colored by the latest value."""
     vals = [v for v in values if v is not None]
     if not vals:
-        cv.put(y, x, ("⣀" if cv.unicode else ".") * w, FAINT)
         return
     last = vals[-1]
     color = grad(gradient, last / top if top else 0)
     need = w * 2
-    vals = [0.0] * max(0, need - len(vals)) + vals[-need:]
+    vals = vals[-need:]
+    if len(vals) % 2:
+        vals.insert(0, vals[0])
+    x += w - len(vals) // 2
+    w = len(vals) // 2
     out = []
     for i in range(w):
         a, b = vals[2 * i], vals[2 * i + 1]
@@ -268,7 +321,7 @@ def spark(cv: Canvas, y: int, x: int, w: int, values, top: float, gradient: str)
 
 
 def meter(cv: Canvas, y: int, x: int, w: int, frac: float | None, gradient: str) -> None:
-    """btop-style ■ meter: gradient fill by position, dim remainder; unknown is all dim."""
+    """Gradient fill with a distinct empty track, even without color."""
     if w <= 0:
         return
     filled = 0 if frac is None or not math.isfinite(frac) else int(round(max(0.0, min(1.0, frac)) * w))
@@ -276,7 +329,7 @@ def meter(cv: Canvas, y: int, x: int, w: int, frac: float | None, gradient: str)
         if i < filled:
             cv.put(y, x + i, "■", grad(gradient, i / max(1, w - 1)))
         else:
-            cv.put(y, x + i, "■", FAINT)
+            cv.put(y, x + i, "·", DIM)
 
 
 # ------------------------------------------------------------------ formatting

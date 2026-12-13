@@ -5,6 +5,7 @@ import curses
 import os
 import pwd
 import threading
+import textwrap
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -18,14 +19,41 @@ from .render import graph, ljust, meter, rjust, sanitize, spark, tag
 from .system import History, SystemSampler, SystemSnapshot, cpu_brand, sort_procs, sysctl
 from .usage import BUCKETS, UsageService, UsageSnapshot
 
-VIEWS = {"1": "overview", "2": "processes", "3": "agents", "4": "usage"}
+VIEWS = {"1": "overview", "2": "processes", "3": "agents", "4": "usage", "5": "fans"}
+LAYOUTS = ("balanced", "processes", "agents", "stacked", "lists", "telemetry", "studio")
+MENU = {
+    "Display": ("Refresh", "Theme", "Symbols", "CPU scale"),
+    "Layout": ("Preset", "Left width", "CPU height", "Reset layout"),
+    "Agents": ("First section", "Session order", "Process sort"),
+}
+MENU_ACTIONS = (("Options", "o"), ("Fans & thermals", "5"), ("Help", "?"), ("Quit", "q"))
+OPTION_HELP = {
+    "Refresh": "System and process sampling interval. Type 100 to 10000 milliseconds, then Enter. Lower values update faster and use more CPU. Sensors and journals run independently.",
+    "Theme": "Preview chart colors, borders and the selection highlight. Requires a 256-color terminal without NO_COLOR.",
+    "Symbols": "Unicode uses two samples per cell and four vertical dots. Choose ASCII if your font cannot display these symbols.",
+    "CPU scale": "Fixed shows 0–100%. Auto zooms CPU and GPU separately to fit recent peaks. Their limits appear beside each plot.",
+    "Preset": "Balanced shows all panels. Processes and Agents expand one list. Stacked uses full-width tables. Lists hides burn. Telemetry hides tables. Studio puts charts beside tables.",
+    "Left width": "Change the left column in split layouts. Minimum widths protect the table columns on small terminals.",
+    "CPU height": "Add or remove rows in the overview CPU and GPU charts. Available space limits the final height.",
+    "Reset layout": "Restore the balanced preset, equal column widths and automatic chart height.",
+    "First section": "Put local processes or metered sessions first. Session costs are never assigned to a process by name.",
+    "Session order": "Order recent sessions by last activity, five-minute token pace or known spend in the trailing hour.",
+    "Process sort": "Rank processes by CPU or resident memory. A process using multiple cores can exceed 100% CPU.",
+}
 BUCKET_COLOR = {"claude": 209, "codex": 75, "cursor": 141}
 SENSOR_SEC = 2.0
 HELP = [
     ("Keys", ""),
+    ("m   o   < >", "menu · options · change refresh by 100 ms"),
+    ("5   f", "fan RPM history, temperatures and sensor access"),
+    ("p", "switch between local processes and metered sessions first"),
     ("1 2 3 4", "overview · processes · agents · usage by provider/model"),
     ("↑ ↓  j k", "move selection (PgUp/PgDn, g/G jump)"),
     ("Tab", "overview: switch selection between processes and agents"),
+    ("l", "cycle layouts; Studio puts system charts beside the lists"),
+    ("[ ]   { }   0", "adjust left width, CPU height, reset layout"),
+    ("- +", "decrease/increase system sampling interval by 100 ms"),
+    ("a", "switch between Unicode and plain ASCII"),
     ("s", "sort processes by CPU or resident memory"),
     ("/  Esc", "filter names, tools, models and IDs · clear filter"),
     ("?  q", "this help · quit"),
@@ -49,6 +77,7 @@ class SensorThread:
     def __init__(self):
         self.sensors = MacSensors()
         self.latest: SensorSnapshot | None = None
+        self.history: deque[SensorSnapshot] = deque(maxlen=150)
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._run, name="sensors", daemon=True)
 
@@ -58,7 +87,9 @@ class SensorThread:
     def _run(self) -> None:
         try:
             while not self.stop.is_set():
-                self.latest = self.sensors.sample()
+                sample = self.sensors.sample()
+                self.history.append(sample)
+                self.latest = sample
                 self.stop.wait(SENSOR_SEC)
         finally:
             self.sensors.close()
@@ -79,6 +110,20 @@ class State:
     rows: dict = field(default_factory=dict)  # list name -> identities in display order (last frame)
     offset: dict = field(default_factory=dict)
     focus: str = "procs"
+    layout: str = "balanced"
+    split: int = 50
+    height_delta: int = 0
+    ascii: bool = False
+    interval_ms: int = 1000
+    theme: str = "Default"
+    metered_first: bool = False
+    session_order: str = "Recent"
+    menu: str = ""
+    menu_row: int = 0
+    interval_entry: str = ""
+    auto_scale: bool = False
+    hits: list = field(default_factory=list)
+    fan_index: int = 0
 
 
 class Monitor:
@@ -93,6 +138,9 @@ class Monitor:
         self.offline = offline
         self.brand = cpu_brand().replace("Apple ", "")
         self.model = sysctl("hw.model")
+        # Apple Silicon core clusters (e.g. "Super"/"Efficiency"); absent on other Macs.
+        self.clusters = [(sysctl(f"hw.perflevel{i}.name"), sysctl(f"hw.perflevel{i}.logicalcpu")) for i in (0, 1)]
+        self.clusters = [(n, int(c)) for n, c in self.clusters if c.isdigit()]
         self.host = sanitize(os.uname().nodename.split(".")[0])
         self.fan_hist = History()
         self.agent_hist: dict[tuple[int, float], deque] = {}
@@ -115,9 +163,9 @@ class Monitor:
         self.sensors.close()
 
     def tick(self) -> None:
-        snap = self.sampler.sample()
         sens = self.sensors.latest
         self.sampler.push_gpu(sens.gpu if sens else None)
+        snap = self.sampler.sample()
         fan = None
         if sens and sens.fans.status == "ok":
             fan = max((r for r in sens.fans.rpms if r is not None), default=None)
@@ -187,67 +235,273 @@ class Painter:
         self.sens = mon.sensors.latest
         self.usage: UsageSnapshot = mon.usage.snapshot
         self.cloud = mon.cloud.snapshot()
+        self.height = cv.h - 2  # toolbar and command strip
+        # Host histories share a fixed-size ring, padded with unknowns at startup.
+        # Use a common time origin so CPU, GPU and I/O stay aligned.
+        self.start = next((i for i, v in enumerate(self.sys.history["cpu"]) if v is not None), 0) if self.sys else 0
 
     # ---------------------------------------------------------------- layout
     def draw(self) -> None:
         cv, w, h = self.cv, self.cv.w, self.cv.h
+        self.s.hits.clear()
         if w < 40 or h < 10:
             msg = ["Terminal too small", f"{w}×{h} — need 40×10", "resize · q quits"]
             for i, line in enumerate(msg):
                 cv.put(h // 2 - 1 + i, max(0, (w - cells(line)) // 2), line, R.AMBER if i == 0 else R.MAIN, i == 0)
             return
-        v = self.s.view
-        if w >= 110 and h >= 30:
-            {"overview": self.full_overview, "processes": self.view_procs, "agents": self.view_agents,
-             "usage": self.view_usage}[v]()
-        elif w >= 80 and h >= 24:
-            {"overview": self.compact_overview, "processes": self.view_procs, "agents": self.view_agents,
-             "usage": self.view_usage}[v]()
+        st = self.s
+        small = w < 80 or h < 24
+        if st.view == "overview":
+            if small:
+                st.focus = "summary"
+                self.small_summary()
+            else:
+                if st.focus == "summary":
+                    st.focus = "procs"
+                self.overview()
+        elif st.view == "processes":
+            self.view_procs()
+        elif st.view == "agents":
+            self.view_agents()
+        elif st.view == "fans":
+            self.fans_view()
+        elif small:
+            self.usage_table(1, 0, w, self.height)
         else:
-            {"overview": self.small_summary, "processes": lambda: self.procs_box(0, 0, w, h),
-             "agents": lambda: self.agents_box(0, 0, w, h), "usage": lambda: self.usage_table(0, 0, w, h)}[v]()
-        if self.s.help:
-            self.help_overlay()
+            self.view_usage()
+        self.toolbar()
+        self.commands()
+        if st.menu or st.help:
+            st.hits.clear()
+            for row in cv.st:
+                for i in range(len(row)):
+                    row[i] = (R.BORDER, False, -1)
+            if st.help:
+                self.help_overlay()
+            elif st.menu == "Main":
+                self.main_menu()
+            else:
+                self.settings()
 
-    def full_overview(self) -> None:
-        w, h = self.cv.w, self.cv.h
-        top = max(12, int(h * 0.34))
-        mid = max(10, int(h * 0.30))
-        self.cpu_box(0, 0, w, top)
-        mw = max(30, int(w * 0.25))
-        nw = max(30, int(w * 0.27))
-        self.mem_box(top, 0, mw, mid)
-        self.net_box(top, mw, nw, mid)
-        self.burn_box(top, mw + nw, w - mw - nw, mid)
-        bottom = h - top - mid
-        pw = int(w * 0.55)
-        self.procs_box(top + mid, 0, pw, bottom)
-        self.agents_box(top + mid, pw, w - pw, bottom)
+    def button(self, y, x, label, action, color=R.CYAN, selected=False):
+        bg = R.SELECT_BG if selected else -1
+        width = self.cv.put(y, x, label, color, True, bg=bg)
+        self.s.hits.append((y, x, x + width, action))
+        return x + width
 
-    def compact_overview(self) -> None:
-        w, h = self.cv.w, self.cv.h
-        self.cpu_box(0, 0, w, 8, compact=True)
-        self.burn_box(8, 0, w, 6, compact=True)
-        rest = h - 14
-        pw = w // 2
-        self.procs_box(14, 0, pw, rest, compact=True)
-        self.agents_box(14, pw, w - pw, rest, compact=True)
+    def toolbar(self):
+        cv, st = self.cv, self.s
+        x = self.button(0, 0, " m Menu ", "m", R.TITLE, True)
+        if cv.w >= 66:
+            x = self.button(0, x + 1, f" l {st.layout} " if st.view == "overview" else " 1 Overview ",
+                            "l" if st.view == "overview" else "1")
+        fans = self.sens.fans if self.sens else None
+        rpm = max((r for r in fans.rpms if r is not None), default=None) if fans else None
+        fan = f" {rpm:.0f} rpm" if rpm is not None and cv.w >= 82 else ""
+        x = self.button(0, x + 1, f" f Fans{fan} ", "f", R.AMBER if fans and fans.status == "unavailable" else R.GREEN)
+        right = cv.w - 16
+        self.button(0, right, " - ", "<", R.HOTKEY)
+        self.button(0, right + 3, f"{st.interval_ms}ms".center(10), "o", R.TITLE)
+        self.button(0, right + 13, " + ", ">", R.HOTKEY)
+        if right - x >= 10:
+            cv.put(0, right - 9, "refresh", R.DIM)
+        clock = time.strftime("%H:%M:%S", time.localtime(self.now))
+        if x + 1 < cv.w // 2 - 4 and cv.w // 2 + 4 < right - 9:
+            cv.put(0, cv.w // 2 - 4, clock, R.TITLE, True)
+        if cv.w >= 112:
+            cv.put(0, right - 23, "agenttop", R.CYAN, True)
+
+    def main_menu(self):
+        cv = self.cv
+        w, h = 34, min(14, cv.h)
+        x, y = (cv.w - w) // 2, (cv.h - h) // 2
+        for row in range(y, y + h):
+            cv.put(row, x, " " * w)
+        box(cv, y, x, w, h, "agenttop", right="Esc back", color=R.CYAN)
+        for i, (name, key) in enumerate(MENU_ACTIONS):
+            selected = i == self.s.menu_row
+            row = y + 2 + i * (2 if h >= 12 else 1)
+            self.button(row, x + 2, f"  {key}    {name:<22}", ("action", key),
+                        R.TITLE if selected else R.MAIN, selected)
+        cv.put(y + h - 2, x + 3, "↑↓ select    Enter open", R.DIM)
+
+    def settings(self) -> None:
+        cv, st = self.cv, self.s
+        w, h = min(86, cv.w - 2), min(19, cv.h)
+        x, y = (cv.w - w) // 2, (cv.h - h) // 2
+        for row in range(y, y + h):
+            cv.put(row, x, " " * w)
+        box(cv, y, x, w, h, "agenttop / Options", color=R.CYAN)
+        self.button(y, x + w - 10, " Esc × ", "m", R.HOTKEY)
+        col = x + 2
+        for tab in MENU:
+            active = tab == st.menu
+            col = self.button(y + 1, col, f" {tab} ", ("tab", tab), R.CYAN if active else R.DIM, active)
+        cv.put(y + 2, x + 1, "─" * (w - 2), R.BORDER)
+        values = {
+            "CPU scale": "Auto" if st.auto_scale else "Fixed",
+            "Refresh": f"{st.interval_entry + '_' if st.interval_entry else st.interval_ms} ms",
+            "Theme": st.theme, "Symbols": "ASCII" if st.ascii or not cv.unicode else "Unicode",
+            "Preset": st.layout,
+            "Left width": f"{st.split}%", "CPU height": f"{st.height_delta:+d} rows", "Reset layout": "Enter",
+            "First section": "Metered" if st.metered_first else "Local",
+            "Session order": st.session_order, "Process sort": st.sort.upper(),
+        }
+        split = 34 if w >= 66 else w - 2
+        stride = 2 if h >= 15 else 1
+        for i, name in enumerate(MENU[st.menu]):
+            row = y + 3 + i * stride
+            selected = i == st.menu_row
+            color = R.TITLE if selected else R.DIM
+            self.button(row, x + 1, " < ", ("change", i, -1), color, selected)
+            self.button(row, x + split - 2, " > ", ("change", i, 1), color, selected)
+            self.button(row, x + 4, f"{name:<14}{values[name]:>{split - 20}}", ("row", i), color, selected)
+        name = MENU[st.menu][st.menu_row]
+        if w >= 66:
+            for row in range(y + 3, y + h - 2):
+                cv.put(row, x + split + 1, "│", R.BORDER)
+            col = x + split + 3
+            cv.put(y + 3, col, name, R.CYAN, True)
+            for i, line in enumerate(textwrap.wrap(OPTION_HELP[name], w - split - 5)[:h - 8]):
+                cv.put(y + 5 + i, col, line, R.MAIN)
+            if h >= 16 and name == "Theme":
+                meter(cv, y + h - 5, col, w - split - 6, 1, "cpu")
+            if h >= 17 and name == "Refresh":
+                rate = 1000 / st.interval_ms
+                cv.put(y + h - 5, col, f"Target: {rate:.2f} samples/sec", R.GREEN)
+                cv.put(y + h - 4, col, "100 ms                  10 s", R.DIM)
+        elif h >= 13:
+            cv.put(y + h - 4, x + 2, clip(OPTION_HELP[name], w - 4), R.DIM)
+        cv.put(y + h - 2, x + 2, "Tab page  ↑↓ row  < > change", R.TITLE)
+
+    def commands(self) -> None:
+        cv, st = self.cv, self.s
+        y = cv.h - 1
+        cv.fill_bg(y, 0, cv.w, R.SELECT_BG)
+        if st.editing or st.filter:
+            text = f" / {st.filter}{'_' if st.editing else ''}   Esc clear"
+            cv.put(y, 0, text, R.AMBER, True, bg=R.SELECT_BG)
+            return
+        overview = st.view == "overview" and st.focus != "summary"
+        label = st.layout if overview else st.view
+        x = cv.put(y, 0, f" {label} ", R.CYAN, True, bg=R.SELECT_BG)
+        keys = [("m", "menu")]
+        if overview:
+            keys.append(("l", "preset"))
+            if st.layout not in ("stacked", "telemetry"):
+                keys.append(("[]", "width"))
+            keys.append(("{}", "height"))
+            if st.layout != "telemetry":
+                keys.append(("Tab", "focus"))
+        if st.view == "agents" or (overview and st.layout != "telemetry"):
+            keys.append(("p", "pace"))
+        keys.append(("1-5", "views"))
+        if st.view != "fans":
+            keys += [("↑↓", "select"), ("/", "filter")]
+        else:
+            keys += [("↑↓", "fan"), ("1", "overview")]
+        if overview or st.view == "processes":
+            keys.append(("s", "sort"))
+        keys.append(("a", "symbols"))
+        if overview:
+            keys.append(("0", "reset"))
+        end = cv.w - 15
+        for key, desc in keys:
+            if x + len(key) + len(desc) + 3 > end:
+                break
+            x += cv.put(y, x, f" {key} ", R.HOTKEY, True, bg=R.SELECT_BG)
+            x += cv.put(y, x, desc + " ", R.MAIN, bg=R.SELECT_BG)
+        cv.put(y, end, " ? help  q quit ", R.TITLE, True, bg=R.SELECT_BG)
+
+    def overview(self) -> None:
+        w, h, st = self.cv.w, self.height, self.s
+        full = w >= 104 and h >= 28
+        top = min(24, max(8, h // 3)) if full else 7
+        reserve = 17 if full else 13
+        if st.layout == "lists":
+            top, reserve = 7, 7
+        elif st.layout == "stacked":
+            reserve = 16
+        elif st.layout == "telemetry":
+            top, reserve = max(7, h // 3), 14
+        top = max(6, min(h - reserve, top + st.height_delta))
+        self.cpu_box(1, 0, w, top, compact=not full or st.layout in ("lists", "stacked"))
+        rest = h - top
+        top += 1
+        left = max(38, min(w - 38, w * st.split // 100))
+        if st.layout == "studio":
+            # System instruments on the left, long-running tables on the right.
+            if w >= 100:
+                left = max(56, left)
+                mid = rest * 3 // 5
+                self.mem_box(top, 0, left // 2, mid)
+                self.net_box(top, left // 2, left - left // 2, mid)
+            else:
+                mid = rest // 2
+                self.net_box(top, 0, left, mid)
+            self.burn_box(top + mid, 0, left, rest - mid)
+            ph = rest * 2 // 5
+            self.procs_box(top, left, w - left, ph)
+            self.agents_column(top + ph, left, w - left, rest - ph)
+        elif st.layout == "lists":
+            self.procs_box(top, 0, left, rest)
+            self.agents_column(top, left, w - left, rest)
+        elif st.layout == "stacked":
+            burn = min(12, max(6, rest // 4))
+            self.burn_box(top, 0, w, burn, compact=burn < 8)
+            ph = (rest - burn) // 2
+            self.procs_box(top + burn, 0, w, ph)
+            self.agents_column(top + burn + ph, 0, w, rest - burn - ph)
+        elif st.layout == "telemetry":
+            mid = rest // 2
+            self.mem_box(top, 0, w // 2, mid)
+            self.net_box(top, w // 2, w - w // 2, mid)
+            fw = max(36, w * 2 // 5)
+            self.burn_box(top + mid, 0, w - fw, rest - mid)
+            self.fans_box(top + mid, w - fw, fw, rest - mid)
+        elif st.layout == "balanced":
+            mid = min(rest - 7, max(8, min(18, h // 4))) if full else 6
+            if full:
+                mw = max(29, w // 4)
+                nw = max(27, w // 4)
+                self.mem_box(top, 0, mw, mid)
+                self.net_box(top, mw, nw, mid)
+                self.burn_box(top, mw + nw, w - mw - nw, mid)
+            else:
+                self.burn_box(top, 0, w, mid, compact=True)
+            self.procs_box(top + mid, 0, left, rest - mid)
+            self.agents_column(top + mid, left, w - left, rest - mid)
+        else:
+            # Give the primary list the entire right column.
+            primary, secondary = ((self.procs_box, self.agents_column) if st.layout == "processes"
+                                  else (self.agents_column, self.procs_box))
+            if full:
+                left = max(56, left)
+            primary(top, left, w - left, rest)
+            if full:
+                mid = max(7, min(14, rest // 3))
+                self.mem_box(top, 0, left // 2, mid)
+                self.net_box(top, left // 2, left - left // 2, mid)
+                top, rest = top + mid, rest - mid
+            burn = min(14, max(6, rest // 2))
+            self.burn_box(top, 0, left, burn, compact=burn < 8)
+            secondary(top + burn, 0, left, rest - burn)
 
     def view_procs(self) -> None:
-        w, h = self.cv.w, self.cv.h
-        head = 8 if h >= 24 else 0
+        w, h = self.cv.w, self.height
+        head = 8 if h >= 23 and w >= 80 else 0
         if head:
-            self.cpu_box(0, 0, w, head, compact=True)
-        self.procs_box(head, 0, w, h - head)
+            self.cpu_box(1, 0, w, head, compact=True)
+        self.procs_box(head + 1, 0, w, h - head)
 
     def view_agents(self) -> None:
-        w, h = self.cv.w, self.cv.h
+        w, h = self.cv.w, self.height
         if w >= 100:
             lw = int(w * 0.56)
-            self.agents_box(0, 0, lw, h, wide=True)
-            self.detail_box(0, lw, w - lw, h)
+            self.agents_box(1, 0, lw, h)
+            self.detail_box(1, lw, w - lw, h)
         else:
-            self.agents_box(0, 0, w, h, wide=True)
+            self.agents_box(1, 0, w, h)
 
     def detail_box(self, y: int, x: int, w: int, h: int) -> None:
         """Selected agent's process tree, or metadata of the selected session/job."""
@@ -308,9 +562,21 @@ class Painter:
             s = next((s for s in self.usage.sessions if ("sess", s.bucket, s.source, s.key) == sel), None)
             if s is None:
                 return
-            info = [("bucket", s.bucket), ("journal", s.source), ("model", sanitize(s.model)), ("session", s.key),
-                    ("tokens 1h", fmt_tok(s.tokens)), ("last usage", fmt_age(self.now - s.last) + " ago"),
-                    ("note", "metered sessions are never joined to PIDs")]
+            cache = 1 - s.m5.fresh / s.m5.tokens if s.m5.tokens else None
+            if h >= 19:
+                chart_h = min(10, h - 15)
+                self.token_graph(y + 1, ix, iw, chart_h, s.history)
+                y, h = y + chart_h, h - chart_h
+            info = [("session", f"{s.source} · {s.key} · {s.bucket}"), ("last model", sanitize(s.model)),
+                    ("last usage", fmt_age(self.now - s.last) + " ago"),
+                    ("5m pace", f"{fmt_tok(s.m5.tokens / 5)} tok/min · {self._rate(s.m5)}/hr"),
+                    ("fresh/min", fmt_tok(s.m5.fresh / 5)),
+                    ("cache reads", f"{cache:.0%} of 5m tokens" if cache is not None else "—"),
+                    ("last hour", f"{fmt_tok(s.h1.tokens)} tokens · {self._usd(s.h1)}"),
+                    ("1h reported", fmt_usd(s.h1.reported_usd) if s.h1.reported_usd else "—"),
+                    ("1h events", str(s.h1.events)),
+                    ("unpriced", f"{s.h1.unpriced_share:.1%} of 1h tokens"),
+                    ("note", "Token value, not invoices or PID spend.")]
         else:
             job = next((j for src in self.cloud for j in src.jobs if (j.provider, j.id) == sel), None)
             if job is None:
@@ -323,93 +589,273 @@ class Painter:
             cv.put(y + 1 + i, ix, ljust(k, 12), R.DIM)
             cv.put(y + 1 + i, ix + 13, clip(v, iw - 13), R.MAIN)
 
+    def fans_view(self) -> None:
+        cv, w, h = self.cv, self.cv.w, self.height
+        samples = tuple(self.m.sensors.history)
+        head = 7 if h >= 11 else h
+        box(cv, 1, 0, w, head, "Fans & thermals", "5", right="Read only", color=R.CYAN)
+        if not samples:
+            cv.put(2, 2, "Waiting for Apple SMC…", R.AMBER)
+            return
+        latest = samples[-1]
+        fans = latest.fans
+        age = fmt_age(time.monotonic() - latest.t)
+        status = {"ok": "connected", "no fans": "no fans", "unavailable": "unavailable"}[fans.status]
+        cv.put(2, 2, f"Apple SMC · {status} · {age} ago", R.GREEN if fans.status == "ok" else R.AMBER, maxw=w - 4)
+        if w >= 78:
+            cv.put(2, w - 31, "Sensor interval: 2 seconds", R.DIM)
+        if fans.status != "ok":
+            cv.put(3, 2, clip(fans.reason or "No fans reported by this Mac", w - 4), R.AMBER)
+        self.s.fan_index = max(0, min(self.s.fan_index, len(fans.rpms) - 1))
+        idx = self.s.fan_index
+        if fans.status == "ok":
+            start = max(0, idx - 1)
+            if len(fans.rpms) == 1:
+                cv.put(4, 2, "F0Ac · actual speed · read only", R.DIM)
+            for i, rpm in enumerate(fans.rpms[start:start + 2], start):
+                row = 3 + i - start
+                txt = "unavailable" if rpm is None else "stopped" if rpm == 0 else f"{rpm:.0f} rpm"
+                self.button(row, 2, f" Fan {i + 1}   {txt:<12}", ("fan", i), R.CYAN, i == idx)
+                vals = [s.fans.rpms[i] if i < len(s.fans.rpms) else None for s in samples]
+                peak = max((v for v in vals if v is not None), default=None)
+                if peak is not None:
+                    spark(cv, row, 23, w - 38, vals, max(1, peak), "cpu")
+                    cv.put(row, w - 14, f"peak {peak:.0f}", R.DIM)
+        temps = latest.temps
+        cv.put(5, 2, clip(f"CPU {_fmt_temp(temps.cpu_avg)}  hot {_fmt_temp(temps.cpu_max)}  GPU {_fmt_temp(temps.gpu_avg)}", w - 4))
+        watts = f"{latest.power:.1f} W" if latest.power is not None else "—"
+        cv.put(6, 2, clip(f"System {watts}  ·  Fan control: macOS", w - 4), R.DIM)
+        remaining = h - head
+        if remaining < 4:
+            return
+        # Each point is one actual hardware read, not a repeated UI sample.
+        charts = []
+        if fans.rpms:
+            charts.append((f"Fan {idx + 1}", "rpm", "cpu",
+                           [s.fans.rpms[idx] if idx < len(s.fans.rpms) else None for s in samples]))
+        charts.append(("CPU die", "°C", "temp", [s.temps.cpu_avg for s in samples]))
+        charts.append(("GPU die", "°C", "gpu", [s.temps.gpu_avg for s in samples]))
+        charts.append(("System power", "W", "disk", [s.power for s in samples]))
+        cols = 2 if w >= 96 else 1
+        charts = charts[:max(1, remaining // 5) * cols]
+        rows = (len(charts) + cols - 1) // cols
+        times = [s.t for s in samples]
+        for i, (name, unit, gradient, values) in enumerate(charts):
+            r, c = divmod(i, cols)
+            y = head + 1 + r * remaining // rows
+            height = (r + 1) * remaining // rows - r * remaining // rows
+            x = c * (w // cols)
+            width = w - x if c == cols - 1 or i == len(charts) - 1 else w // cols
+            gutter = 7 if height >= 7 else 0
+            plot = width - 2 - gutter
+            values = values[-2 * plot:]
+            valid = [v for v in values if v is not None]
+            reading = f"{values[-1]:.0f} {unit}" if values[-1] is not None else "unavailable"
+            box(cv, y, x, width, height, name, right=reading, title_color=R.grad(gradient, .75))
+            if not valid:
+                cv.put(y + 1, x + 2, "No sensor readings", R.DIM)
+                continue
+            low, peak = min(valid), max(valid)
+            stats = f"min {low:.0f}   avg {sum(valid)/len(valid):.0f}   max {peak:.0f}"
+            if len(valid) > 1 and width >= 52:
+                stats += f"   change {valid[-1] - valid[0]:+.0f}"
+            cv.put(y + 1, x + 2, clip(stats, width - 4), R.DIM)
+            # A bounded local range reveals small changes without magnifying
+            # sensor noise. Keep an explicit zero reading on the baseline.
+            floor, ceiling = 0, max(1, peak * 1.1)
+            if gutter:
+                pad = max(25 if unit == "rpm" else 2, (peak - low) * .12)
+                floor, ceiling = max(0, int(low - pad)), int(peak + pad + .99)
+                cv.put(y + 2, x + 1, f"{ceiling:5} ", R.DIM)
+                cv.put(y + height - 2, x + 1, f"{floor:5} ", R.DIM)
+                values = [None if v is None else v - floor for v in values]
+            graph(cv, y + 2, x + 1 + gutter, plot, height - 3, values, ceiling - floor, gradient)
+            R.time_axis(cv, y + height - 1, x + 1 + gutter, plot, len(values), times)
+
     def view_usage(self) -> None:
-        w, h = self.cv.w, self.cv.h
+        w, h = self.cv.w, self.height
         bh = max(8, min(14, h // 2 - 2))
-        self.burn_box(0, 0, w, bh, wide=True)
-        self.usage_table(bh, 0, w, h - bh)
+        self.burn_box(1, 0, w, bh)
+        self.usage_table(bh + 1, 0, w, h - bh)
 
     # ---------------------------------------------------------------- cpu
     def header_tags(self, y: int, x: int, w: int) -> None:
         cv = self.cv
-        clock = time.strftime("%H:%M:%S", time.localtime(self.now))
-        tag(cv, y, x + (w - cells(clock)) // 2 - 1, clock, fg=R.TITLE, bold=True)
-        right = f"agenttop · {self.m.model} · 1000ms" if w >= 80 else "agenttop"
+        right = f"{self.m.brand} · {self.m.model}"
         rx = x + w - 4 - cells(right)
-        if rx > x + (w + cells(clock)) // 2 + 1:
-            tag(cv, y, rx, right, fg=R.DIM)
+        tag(cv, y, rx, right, fg=R.CYAN)
         b = self.sys.battery if self.sys else None
         label = f"BAT{'▲' if b[1] else '▼'} {b[0]:.0f}% " if b else ""
         bw = cells(label) + 10
         bx = rx - bw - 3
-        if b and bx > x + (w + cells(clock)) // 2 + 1:
+        if b and bx > x + 15:
             pct = b[0]
-            cv.put(y, bx, "┐", R.BORDER)
+            cv.put(y, bx, " ")
             cv.put(y, bx + 1, label, R.MAIN)
             meter(cv, y, bx + 1 + cells(label), 10, pct / 100, "mem")
-            cv.put(y, bx + 1 + bw, "┌", R.BORDER)
-        if self.s.filter or self.s.editing:
-            f = f"filter: {self.s.filter}{'_' if self.s.editing else ''}"
-            tag(cv, y, x + 12, clip(f, max(8, w // 2 - 24)), fg=R.AMBER)
+            cv.put(y, bx + 1 + bw, " ")
 
     def cpu_box(self, y: int, x: int, w: int, h: int, compact: bool = False) -> None:
         cv, snap, sens = self.cv, self.sys, self.sens
-        box(cv, y, x, w, h, "cpu", "1")
-        iw = min(max(34, int(w * 0.36)), 58) if not compact else min(44, w // 2)
-        self.header_tags(y, x, w if not compact else w - iw - 2)
+        box(cv, y, x, w, h, "CPU", "1", title_color=R.CYAN)
+        iw = min(max(34, int(w * 0.39)), 60) if not compact else min(44, w // 2)
+        self.header_tags(y, x, w)
         if snap is None:
             return
         gx, gy, gw, gh = x + 1, y + 1, w - iw - 3, h - 2
         hist = snap.history
-        if gh >= 4 and gw > 10:
-            up = max(2, int(round(gh * 0.62)))
-            down = gh - up - 1
-            graph(cv, gy, gx, gw, up, hist["cpu"], 100, "cpu")
-            label = "─ cpu total ▲ ▼ gpu ─"
-            cv.put(gy + up, gx, "─" * gw, R.FAINT)
-            cv.put(gy + up, gx + max(0, (gw - cells(label)) // 2), label, R.DIM)
-            if down > 0:
-                graph(cv, gy + up + 1, gx, gw, down, hist["gpu"], 100, "gpu", mirror=True)
-        elif gw > 10:
-            graph(cv, gy, gx, gw, gh, hist["cpu"], 100, "cpu")
-        cv.put(y + h - 1, x + 2, f" up {_uptime(self.now - snap.boot)} ", R.DIM)
+        up = round((gh - 1) * 0.62)
+        down = gh - up - 1
+        gutter = 5 if self.s.auto_scale or (gw >= 40 and up >= 3) else 0
+        plot = gw - gutter
+        start = max(self.start, len(hist["cpu"]) - plot * 2)
+        window = len(hist["cpu"]) - start if snap.cpu_total is not None else 0
+        axis = gy + up
+        cv.put(axis, gx, "─" * gw, R.BORDER)
+        labels = []
+        for name, row, height, mirror in (("cpu", gy, up, False), ("gpu", axis + 1, down, True)):
+            samples = hist[name][start:]
+            valid = [v for v in samples if v is not None]
+            peak = max(valid, default=0)
+            scale = next(n for n in (10, 25, 50, 75, 100) if peak <= n) if self.s.auto_scale else 100
+            graph(cv, row, gx + gutter, plot, height, samples, scale, name, mirror=mirror)
+            if not mirror:
+                # System (kernel) time as a deeper band under the total, like btop's stacked shading.
+                R.recolor(cv, row, gx + gutter, plot, height, hist["cpu_sys"][start:], scale, 25)
+            if gutter:
+                marks = (1, 0.75, 0.5, 0.25) if height >= 8 else (1, 0.5) if height >= 5 else (1,)
+                for frac in marks:
+                    r = round((1 - frac) * (height - 1))
+                    cv.put(row + (height - 1 - r if mirror else r), gx, f"{scale * frac:3.0f}%", R.DIM)
+            label = "▼ GPU" if mirror else "CPU ▲"
+            if valid:
+                label += f" {fmt_pct(samples[-1])}"
+                if not mirror and snap.cpu_user is not None and gw >= 60:
+                    label += f"  usr {snap.cpu_user:.0f}  sys {snap.cpu_sys:.0f}"
+                if mirror and sens and sens.gpu_detail.get("renderer") is not None and gw >= 72:
+                    label += f"  rend {sens.gpu_detail['renderer']:.0f}  tile {sens.gpu_detail.get('tiler', 0):.0f}"
+                if gw >= (96 if compact else 84):
+                    label += f"  avg {sum(valid) / len(valid):.0f}  max {peak:.0f}"
+            else:
+                label += " —"
+            labels.append(label)
+        for label, col, color in ((labels[0], gx, R.CYAN), (labels[1], gx + gw - len(labels[1]) - 2, 141)):
+            cv.put(axis, col, f" {label} ", color, True)
+        if compact:
+            if window > 1:
+                span = fmt_age(hist["time"][-1] - hist["time"][start])
+                tag(cv, axis, gx + (gw - len(span) - 2) // 2, span, fg=R.MAIN)
+        elif window:
+            R.time_axis(cv, y + h - 1, gx + gutter, plot, window, hist["time"])
         # inset
         ix = x + w - iw - 2
-        if h > 8:
-            box(cv, y + 1, ix, iw + 1, h - 2, sanitize(self.m.brand), color=R.FAINT, title_color=R.CYAN)
-            self.cpu_inset(y + 2, ix + 1, iw - 1, h - 4)
-        else:
-            tag(cv, y, ix, sanitize(self.m.brand), fg=R.CYAN, bold=True)
-            for r in range(1, h - 1):
-                cv.put(y + r, ix, "│", R.FAINT)
-            self.cpu_inset(y + 1, ix + 1, iw, h - 2)
+        cv.put(y + h - 1, ix, "┴", R.BORDER)
+        for r in range(1, h - 1):
+            cv.put(y + r, ix, "│", R.BORDER)
+        cores = f"{len(snap.per_core)} cores" if snap.per_core else "sampling"
+        tag(cv, y + h - 1, ix + 1, cores, fg=R.CYAN, bold=True)
+        uptime = f"up {_uptime(self.now - snap.boot)}"
+        if len(cores) + len(uptime) + 6 <= iw:
+            tag(cv, y + h - 1, x + w - len(uptime) - 4, uptime, fg=R.DIM)
+        self.cpu_inset(y + 1, ix + 2, iw - 2, h - 2)
+        if compact and snap.mem_total:
+            text = f"RAM {snap.mem_used / snap.mem_total:.0%}  ▼ {fmt_rate_short(snap.net_rx)}  ▲ {fmt_rate_short(snap.net_tx)}"
+            tag(cv, y + h - 1, x + 2, clip(text, gw - 4), fg=R.MAIN)
 
     def cpu_inset(self, y: int, x: int, w: int, h: int) -> None:
         cv, snap, sens = self.cv, self.sys, self.sens
         temps = sens.temps if sens else None
-        rows: list = []
-        sp = 6 if w >= 40 else 0
+        sp = 8 if w >= 44 else 6 if w >= 38 else 0
 
-        def bar_line(label: str, frac, pct, gradient, hist, top, tail: str, tail_color: int):
+        def bar_line(label, frac, pct, gradient, hist, top, tail, tail_color):
             def draw(yy):
                 cv.put(yy, x, label, R.CYAN, True)
-                mw = w - 4 - 5 - (sp + 1 if sp else 0) - cells(tail) - 1
-                meter(cv, yy, x + 4, max(3, mw), frac, gradient)
-                cv.put(yy, x + 4 + max(3, mw), rjust(fmt_pct(pct), 5), R.MAIN)
-                xx = x + 4 + max(3, mw) + 6
+                mw = max(3, w - 4 - 5 - (sp + 1 if sp else 0) - cells(tail) - 1)
+                meter(cv, yy, x + 4, mw, frac, gradient)
+                cv.put(yy, x + 4 + mw, rjust(fmt_pct(pct), 5), R.MAIN)
+                xx = x + 4 + mw + 6
                 if sp:
                     spark(cv, yy, xx, sp, hist, top, gradient)
                     xx += sp + 1
                 cv.put(yy, xx, tail, tail_color)
             return draw
 
-        rows.append(bar_line("CPU", (snap.cpu_total or 0) / 100 if snap.cpu_total is not None else None,
-                             snap.cpu_total, "cpu", snap.history["cpu"], 100,
-                             _fmt_temp(temps.cpu_avg if temps else None), _temp_color(temps.cpu_avg if temps else None)))
+        def kv_line(items):
+            """[(label, value, color)] laid out left to right, dropping what does not fit."""
+            def draw(yy):
+                xx = x
+                for label, value, color in items:
+                    need = len(label) + 1 + cells(value) + 2
+                    if xx + need - 2 > x + w:
+                        break
+                    cv.put(yy, xx, label, R.DIM)
+                    cv.put(yy, xx + len(label) + 1, value, color)
+                    xx += need
+            return draw
+
+        cpu_t = temps.cpu_avg if temps else None
+        cpu_line = bar_line("CPU", (snap.cpu_total or 0) / 100 if snap.cpu_total is not None else None,
+                            snap.cpu_total, "cpu", snap.history["cpu"], 100, _fmt_temp(cpu_t), _temp_color(cpu_t))
+        split = []
+        if snap.cpu_user is not None:
+            split = [("usr", f"{snap.cpu_user:.0f}%", R.CYAN), ("sys", f"{snap.cpu_sys:.0f}%", 133)]
+        clusters = " + ".join(f"{n}{name[0]}" for name, n in self.m.clusters)
+        if clusters:
+            split.append(("cores", clusters, R.MAIN))
+        if temps and temps.cpu_max is not None:
+            split.append(("hot", _fmt_temp(temps.cpu_max), _temp_color(temps.cpu_max)))
         cores = snap.per_core
-        avail = h - 4
+        la = snap.load
+
+        def load_row(yy):
+            load = f"Load avg {la[0]:.2f} {la[1]:.2f} {la[2]:.2f}"
+            cv.put(yy, x + w - cells(load), load, R.MAIN)
+            n = len(cores) or 1
+            cv.put(yy, x, "load/core", R.DIM)
+            cv.put(yy, x + 10, f"{la[0] / n:.2f}", R.grad("cpu", min(1, la[0] / n)))
+
+        watts = sens.power if sens else None
+        pvals = [v for v in self.m.power_hist.values() if v is not None]
+
+        def power_row(yy):
+            cv.put(yy, x, "PWR", R.CYAN, True)
+            txt = f"{watts:5.1f} W" if watts is not None else "    —"
+            cv.put(yy, x + 4, txt, R.MAIN)
+            stats = f"min {min(pvals):.0f}  max {max(pvals):.0f}" if pvals else ""
+            sw = w - 4 - cells(txt) - 2 - cells(stats) - 1
+            if sw >= 4:
+                spark(cv, yy, x + 5 + cells(txt), sw, self.m.power_hist.values(), max(pvals + [20.0]), "temp")
+            cv.put(yy, x + w - cells(stats), stats, R.DIM)
+
+        gpu = sens.gpu if sens else None
+        gpu_t = temps.gpu_avg if temps else None
+        gpu_line = bar_line("GPU", gpu / 100 if gpu is not None else None, gpu, "gpu", snap.history["gpu"], 100,
+                            _fmt_temp(gpu_t), _temp_color(gpu_t))
+        detail = sens.gpu_detail if sens else {}
+        gitems = []
+        for key, label in (("renderer", "rend"), ("tiler", "tile")):
+            if key in detail:
+                gitems.append((label, f"{detail[key]:.0f}%", R.grad("gpu", detail[key] / 100)))
+        if "used_mem" in detail:
+            mem = fmt_mem(int(detail["used_mem"]))
+            if "alloc_mem" in detail:
+                mem += f"/{fmt_mem(int(detail['alloc_mem']))}"
+            gitems.append(("vram", mem, R.MAIN))
+
+        def fan_row(yy):
+            fans = sens.fans if sens else None
+            cv.put(yy, x, "FAN", R.CYAN, True)
+            if fans is None or fans.status != "ok":
+                cv.put(yy, x + 4, "reading…" if fans is None else fans.status, R.DIM)
+                return
+            txt = "  ".join("—" if r is None else f"{r:.0f}" for r in fans.rpms) + " rpm"
+            cv.put(yy, x + 4, clip(txt, w - 4), R.MAIN)
+
+        # Core rows: as many columns as needed to fit, wider cells get a meter as well as the history.
+        avail = h - 4 - (1 if split else 0)
         cols = next((c for c in (1, 2, 3, 4) if w // c >= 13 and (len(cores) + c - 1) // c <= avail), 0)
         need = (len(cores) + cols - 1) // cols if cols else 0
+        core_rows = []
         if cores and cols:
             cw = w // cols
             for r in range(need):
@@ -419,13 +865,18 @@ class Painter:
                         if i >= len(cores):
                             continue
                         cx = x + c * cw
+                        inner = cw - (1 if c < cols - 1 else 0)
                         cv.put(yy, cx, f"C{i}", R.DIM)
-                        sw = max(3, cw - 4 - 6 - (1 if c < cols - 1 else 0))
                         hist = snap.history["cores"][i] if i < len(snap.history["cores"]) else []
-                        spark(cv, yy, cx + 3, sw, hist, 100, "cpu")
-                        cv.put(yy, cx + 3 + sw, rjust(fmt_pct(cores[i]), 5), R.grad("cpu", cores[i] / 100))
-                rows.append(core_row)
-        elif cores:
+                        mw = (inner - 9) // 3 if inner >= 24 else 0
+                        if mw:
+                            meter(cv, yy, cx + 4, mw, cores[i] / 100, "cpu")
+                        sx = cx + 4 + mw + (1 if mw else 0)
+                        sw = max(3, inner - (sx - cx) - 5)
+                        spark(cv, yy, sx, sw, hist, 100, "cpu")
+                        cv.put(yy, sx + sw, rjust(fmt_pct(cores[i]), 5), R.grad("cpu", cores[i] / 100))
+                core_rows.append(core_row)
+        elif cores and h >= 5:
             def cores_compact(yy):
                 cv.put(yy, x, "Cores", R.DIM)
                 xx = x + 6
@@ -435,54 +886,125 @@ class Painter:
                     ch = " ▁▂▃▄▅▆▇█"[min(8, int(v / 100 * 8 + 0.5))] if cv.unicode else str(min(9, int(v / 10)))
                     cv.put(yy, xx, ch, R.grad("cpu", v / 100))
                     xx += 1
-            rows.append(cores_compact)
-        la = snap.load
+            core_rows.append(cores_compact)
 
-        def load_row(yy):
-            load = f"Load avg: {la[0]:.2f} {la[1]:.2f} {la[2]:.2f}"
-            cv.put(yy, x, rjust(load, w), R.MAIN)
-            watts = sens.power if sens else None
-            free = w - cells(load) - 1
-            if watts is not None and free >= 10:
-                txt = f"PWR {watts:.1f}W"
-                cv.put(yy, x, "PWR", R.CYAN, True)
-                cv.put(yy, x + 4, txt[4:], R.MAIN)
-                vals = [v for v in self.m.power_hist.values() if v is not None]
-                sw = min(8, free - cells(txt) - 2)
-                if sw >= 3:
-                    spark(cv, yy, x + cells(txt) + 1, sw, self.m.power_hist.values(), max(vals + [30.0]), "temp")
-        rows.append(load_row)
-        gpu = sens.gpu if sens else None
-        rows.append(bar_line("GPU", gpu / 100 if gpu is not None else None, gpu, "gpu", snap.history["gpu"], 100,
-                             _fmt_temp(temps.gpu_avg if temps else None), _temp_color(temps.gpu_avg if temps else None)))
+        # Display order, each row tagged with its priority (lower survives longer on short panels).
+        layout = [(0, cpu_line)]
+        if split:
+            layout.append((5, kv_line(split)))
+        layout += [(1, r) for r in core_rows]
+        layout += [(4, load_row), (3, power_row), (0, gpu_line)]
+        if gitems:
+            layout.append((2, kv_line(gitems)))
+        layout.append((6, fan_row))
+        keep = sorted(range(len(layout)), key=lambda i: (layout[i][0], i))[:h]
+        for row, i in enumerate(sorted(keep)):
+            layout[i][1](y + row)
 
-        def fan_row(yy):
-            cv.put(yy, x, "FAN", R.CYAN, True)
-            fans = sens.fans if sens else None
-            if fans is None:
-                cv.put(yy, x + 4, "reading…", R.DIM)
-            elif fans.status == "no fans":
-                cv.put(yy, x + 4, "No fans", R.DIM)
-            elif fans.status == "unavailable":
-                cv.put(yy, x + 4, clip(f"unavailable · {fans.reason}", w - 4), R.AMBER)
-            else:
-                txt = " ".join("—" if r is None else ("stopped" if r == 0 else f"{r:.0f}") for r in fans.rpms) + " rpm"
-                cv.put(yy, x + 4, txt, R.MAIN)
-                vals = [v for v in self.m.fan_hist.values() if v is not None]
-                top = max(vals + [3000.0])
-                sw = w - 4 - cells(txt) - 2 - 7
-                if sw > 3:
-                    spark(cv, yy, x + 5 + cells(txt), sw, self.m.fan_hist.values(), top, "temp")
-                mx = temps.cpu_max if temps else None
-                cv.put(yy, x + w - 7, rjust(f"↑{_fmt_temp(mx)}" if mx else "", 7), _temp_color(mx))
-        rows.append(fan_row)
-        for i, draw in enumerate(rows[:h]):
-            draw(y + i)
+    def fans_box(self, y: int, x: int, w: int, h: int) -> None:
+        """Every fan the SMC reports: live RPM against target and rated range, with its own history."""
+        cv = self.cv
+        samples = tuple(self.m.sensors.history)
+        latest = samples[-1] if samples else None
+        fans = latest.fans if latest else None
+        status = "reading…" if fans is None else f"{len(fans.rpms)} fan{'s' if len(fans.rpms) != 1 else ''} · read only" \
+            if fans.status == "ok" else fans.status
+        box(cv, y, x, w, h, "Fans", "5", right=status, title_color=R.GREEN,
+            color=R.CYAN if self.s.focus == "fans" else R.BORDER)
+        self.s.hits.append((y, x, x + 10, "f"))
+        ix, iw = x + 1, w - 2
+        if fans is None or fans.status != "ok":
+            msg = "Waiting for Apple SMC…" if fans is None else clip(fans.reason or "No fans reported by this Mac", iw - 2)
+            cv.put(y + 1, ix + 1, msg, R.AMBER)
+            return
+        temps = latest.temps
+        footer = h >= 7
+        n = len(fans.rpms)
+        per = (h - 2 - footer) // n
+        times = [s.t for s in samples]
+        for i in range(n):
+            fy = y + 1 + i * per
+            if per < 1:
+                break
+            rpm = fans.rpms[i]
+            lo_r = fans.minimum[i] if i < len(fans.minimum) else None
+            hi_r = fans.maximum[i] if i < len(fans.maximum) else None
+            tgt = fans.target[i] if i < len(fans.target) else None
+            name = f"Fan {i + 1}" if n > 1 else "Fan"
+            cv.put(fy, ix, name, R.GREEN, True)
+            txt = "—" if rpm is None else "stopped" if rpm == 0 else f"{rpm:.0f} rpm"
+            cv.put(fy, ix + 7, txt, R.TITLE, True)
+            xx = ix + 7 + cells(txt) + 2
+            frac = None
+            if rpm is not None and hi_r:
+                frac = rpm / hi_r
+                mw = max(0, min(16, iw // 5))
+                if mw >= 4 and xx + mw + 6 < ix + iw:
+                    meter(cv, fy, xx, mw, frac, "temp")
+                    cv.put(fy, xx + mw + 1, f"{frac:.0%}", R.DIM)
+                    xx += mw + 6
+            facts = []
+            if tgt is not None:
+                facts.append(f"target {tgt:.0f}")
+            if lo_r is not None and hi_r is not None:
+                facts.append(f"rated {lo_r:.0f}–{hi_r:.0f}")
+            vals = [s.fans.rpms[i] if i < len(s.fans.rpms) else None for s in samples]
+            valid = [v for v in vals if v is not None]
+            if valid and len(valid) > 1:
+                facts.append(f"min {min(valid):.0f} max {max(valid):.0f}")
+            cv.put(fy, xx, clip("  ".join(facts), ix + iw - xx), R.DIM)
+            gh = per - 1
+            if gh < 1 or not valid:
+                continue
+            gutter = 6 if iw >= 40 and gh >= 2 else 0
+            plot = iw - gutter
+            vals = vals[-plot * 2:]
+            # Local range around readings and target: small RPM changes stay visible, labels make the zoom explicit.
+            ref = [v for v in valid[-plot * 2:]] + ([tgt] if tgt is not None else [])
+            pad = max(25.0, (max(ref) - min(ref)) * 0.15)
+            floor, ceil = max(0.0, min(ref) - pad), max(ref) + pad
+            if gutter:
+                cv.put(fy + 1, ix, f"{ceil:5.0f}", R.DIM)
+                if gh >= 2:
+                    cv.put(fy + gh, ix, f"{floor:5.0f}", R.DIM)
+            if tgt is not None and gh >= 2:
+                tr = round((tgt - floor) / (ceil - floor) * (gh - 1))
+                cv.put(fy + gh - tr, ix + gutter, "╌" * plot if cv.unicode else "-" * plot, 94)
+            graph(cv, fy + 1, ix + gutter, plot, gh, [None if v is None else v - floor for v in vals],
+                  ceil - floor, "temp")
+            if i == n - 1 and not footer and gh >= 2:
+                R.time_axis(cv, y + h - 1, ix + gutter, plot, len(vals), times)
+        if footer:
+            fy = y + h - 2
+            items = [("CPU", _fmt_temp(temps.cpu_avg), _temp_color(temps.cpu_avg)),
+                     ("hot", _fmt_temp(temps.cpu_max), _temp_color(temps.cpu_max)),
+                     ("GPU", _fmt_temp(temps.gpu_avg), _temp_color(temps.gpu_avg)),
+                     ("power", f"{latest.power:.1f} W" if latest.power is not None else "—", R.MAIN)]
+            xx = ix
+            for label, value, color in items:
+                if xx + len(label) + cells(value) + 3 > ix + iw:
+                    break
+                cv.put(fy, xx, label, R.DIM)
+                cv.put(fy, xx + len(label) + 1, value, color)
+                xx += len(label) + cells(value) + 4
+            if samples:
+                R.time_axis(cv, y + h - 1, ix + 6, iw - 6, min(len(times), (iw - 6) * 2), times)
+
+    def agents_column(self, y: int, x: int, w: int, h: int) -> None:
+        """Agents with the fan panel underneath when there is room for both."""
+        fans = self.sens.fans if self.sens else None
+        n = len(fans.rpms) if fans and fans.status == "ok" else 0
+        if h >= 11:
+            fh = max(5, min(h // 2, 4 + n * 5)) if n else 4
+            self.agents_box(y, x, w, h - fh)
+            self.fans_box(y + h - fh, x, w, fh)
+        else:
+            self.agents_box(y, x, w, h)
 
     # ---------------------------------------------------------------- mem / net
     def mem_box(self, y: int, x: int, w: int, h: int) -> None:
         cv, snap = self.cv, self.sys
-        box(cv, y, x, w, h, "mem")
+        box(cv, y, x, w, h, "Memory & disk", title_color=R.GREEN)
         if snap is None:
             return
         iw = w - 2
@@ -493,7 +1015,8 @@ class Painter:
         def kv(label, value, color=R.MAIN):
             def d(yy):
                 cv.put(yy, ix, label, R.DIM)
-                cv.put(yy, ix + iw - cells(value), value, color)
+                text = clip(value, iw - len(label) - 1)
+                cv.put(yy, ix + iw - cells(text), text, color)
             return d
 
         def bar(frac, gradient):
@@ -502,27 +1025,22 @@ class Painter:
                 cv.put(yy, ix + iw - 4, rjust(fmt_pct(frac * 100 if frac is not None else None), 4), R.MAIN)
             return d
 
-        def hist_graph(name, gradient, rows):
-            def d(yy):
-                graph(cv, yy - rows + 1, ix, iw, rows, snap.history[name], 100, gradient)
-            return d
-
         used_f = snap.mem_used / tot if tot else None
         lines.append((1, kv("Total:", fmt_bytes(tot))))
         lines.append((1, kv("Used:", fmt_bytes(snap.mem_used), R.grad("mem", used_f or 0))))
         lines.append((1, bar(used_f, "mem")))
-        lines.append((1, kv("Available:", fmt_bytes(snap.mem_available))))
-        if snap.mem_wired is not None:
+        if h >= 8:
+            lines.append((1, kv("Available:", fmt_bytes(snap.mem_available))))
+        if snap.mem_wired is not None and h >= 11:
             lines.append((1, kv("Wired:", fmt_bytes(snap.mem_wired))))
         sw_f = snap.swap_used / snap.swap_total if snap.swap_total else None
         lines.append((1, kv("Swap:", f"{fmt_bytes(snap.swap_used)} / {fmt_bytes(snap.swap_total)}" if snap.swap_total else "off")))
-        if snap.swap_total:
+        if snap.swap_total and h >= 9:
             lines.append((1, bar(sw_f, "swap")))
         df = snap.disk_used / snap.disk_total if snap.disk_used is not None and snap.disk_total else None
         lines.append((1, kv("Disk:", f"{fmt_bytes(snap.disk_used, 0)} / {fmt_bytes(snap.disk_total, 0)}")))
         lines.append((1, bar(df, "disk")))
         avail = h - 2
-        used_rows = sum(n for n, _ in lines)
         yy = y + 1
         for n, d in lines:
             if yy >= y + 1 + avail:
@@ -531,26 +1049,39 @@ class Painter:
             yy += n
         extra = y + h - 1 - yy
         if extra >= 2:
-            graph(cv, yy, ix, iw, extra, snap.history["mem"], 100, "mem")
-        del used_rows
+            start = max(self.start, len(snap.history["mem"]) - iw * 2)
+            mem = snap.history["mem"][start:]
+            upper = extra // 2 if extra >= 5 and snap.swap_total else extra
+            graph(cv, yy, ix, iw, upper, mem, 100, "mem")
+            if upper < extra:
+                cv.put(yy + upper, ix, "─" * iw, R.FAINT)
+                tag(cv, yy + upper, ix + 1, "RAM ▲  ▼ Swap", fg=R.MAIN)
+                graph(cv, yy + upper + 1, ix, iw, extra - upper - 1, snap.history["swap"][start:],
+                      100, "swap", mirror=True)
+            if snap.cpu_total is not None:
+                R.time_axis(cv, y + h - 1, ix, iw, len(mem), snap.history["time"])
 
     def net_box(self, y: int, x: int, w: int, h: int) -> None:
         cv, snap = self.cv, self.sys
         scope = "+".join(snap.net_ifaces) if snap and snap.net_ifaces else "no link"
-        box(cv, y, x, w, h, "net", right=clip(scope, max(6, w // 2 - 4)))
+        box(cv, y, x, w, h, "Network", right=clip(scope, max(6, w // 2 - 4)), title_color=117)
         if snap is None:
             return
         ix, iw = x + 1, w - 2
         sw = min(22, max(16, iw // 2))
         gw = iw - sw - 1
         gh = h - 2
-        rx_hist, tx_hist = snap.history["net_rx"], snap.history["net_tx"]
+        start = max(self.start, len(snap.history["net_rx"]) - gw * 2)
+        rx_hist, tx_hist = snap.history["net_rx"][start:], snap.history["net_tx"][start:]
         top = max([v for v in rx_hist + tx_hist if v] + [1024.0])
         up = max(1, gh // 2)
         if gw > 4:
             graph(cv, y + 1, ix, gw, up, rx_hist, top, "down")
             graph(cv, y + 1 + up, ix, gw, gh - up, tx_hist, top, "up", mirror=True)
-            cv.put(y + 1, ix, fmt_bytes(top, 0) + "/s", R.FAINT)
+            if snap.cpu_total is not None:
+                R.time_axis(cv, y + h - 1, ix, gw, len(rx_hist), snap.history["time"])
+            for row in range(gh):
+                cv.put(y + 1 + row, ix + gw, "│", R.FAINT)
         sx = ix + gw + 1
         peak_rx = max([v for v in rx_hist if v is not None], default=None)
         peak_tx = max([v for v in tx_hist if v is not None], default=None)
@@ -570,8 +1101,13 @@ class Painter:
                 cv.put(y + 1 + i, sx + sw - cells(v), v, R.MAIN if k in ("▼", "▲") or k.startswith("disk") else R.DIM)
         if gh > len(rows) + 1:
             dh = gh - len(rows)
-            dtop = max([v for v in snap.history["disk_r"] + snap.history["disk_w"] if v] + [1 << 20])
-            graph(cv, y + 1 + len(rows), sx, sw, dh, snap.history["disk_r"], dtop, "disk")
+            start = max(self.start, len(snap.history["disk_r"]) - sw * 2)
+            reads, writes = snap.history["disk_r"][start:], snap.history["disk_w"][start:]
+            dtop = max([v for v in reads + writes if v] + [1 << 20])
+            dy = y + 1 + len(rows)
+            graph(cv, dy, sx, sw, dh // 2, reads, dtop, "disk")
+            graph(cv, dy + dh // 2, sx, sw, dh - dh // 2, writes, dtop, "up", mirror=True)
+            tag(cv, y + h - 1, sx, "R ▲  ▼ W", fg=R.DIM)
 
     # ---------------------------------------------------------------- tokens
     def _usage_tag(self) -> tuple[str, int]:
@@ -586,30 +1122,46 @@ class Painter:
             return "partial data", R.AMBER
         return "live", R.GREEN
 
-    def burn_box(self, y: int, x: int, w: int, h: int, compact: bool = False, wide: bool = False) -> None:
+    def token_graph(self, y: int, x: int, w: int, h: int, history) -> None:
+        if not history or w < 9:
+            return
+        top = max(history)
+        if top:
+            legend = f"peak {fmt_tok(top)}/min"
+            avg = f"  avg {fmt_tok(sum(history) / len(history))}/min"
+            if len(legend + avg) <= w:
+                legend += avg
+            if len(legend) <= w and h >= 5:
+                self.cv.put(y, x, legend, R.AMBER)
+                y, h = y + 1, h - 1
+            # Preserve peaks when several minute buckets share a dot.
+            n = w * 2
+            count = len(history)
+            values = history if count <= n else [
+                max(history[i * count // n:(i + 1) * count // n]) for i in range(n)
+            ]
+            graph(self.cv, y, x, w, h - 1, values, top, "tok")
+        else:
+            msg = "No tokens in the last hour" if w >= 28 else "No tokens"
+            self.cv.put(y + (h - 1) // 2, x + (w - len(msg)) // 2, msg, R.DIM)
+        R.time_axis(self.cv, y + h - 1, x, w, len(history))
+
+    def burn_box(self, y: int, x: int, w: int, h: int, compact: bool = False) -> None:
         cv, u = self.cv, self.usage
         label, color = self._usage_tag()
-        box(cv, y, x, w, h, "token burn", "4")
+        box(cv, y, x, w, h, "Token burn", "4", title_color=R.AMBER)
         tag(cv, y, x + w - 4 - cells(label), label, fg=color, bold=True)
         ix, iw, ih = x + 1, w - 2, h - 2
         if u.status == "unavailable" or u.total is None:
             cv.put(y + 1, ix + 1, clip(u.reason or "waiting for Tokenwatch…", iw - 2), R.AMBER if u.status != "unavailable" else R.RED)
             return
         t = u.total
-        sw = min(34, max(26, iw * 2 // 5)) if not compact else min(40, iw // 2)
+        sw = min(36, max(26, iw * 2 // 5))
         gw = iw - sw - 1
-        # 60 one-minute buckets stretched to the graph width
-        hist = list(u.history)
-        if gw > 4:
-            rep = max(1, (gw * 2) // max(1, len(hist)))
-            vals = [v for v in hist for _ in range(rep)]
-            top = max(hist + [1])
-            graph(cv, y + 1, ix, gw, ih, vals, top, "tok")
-            if top > 1:
-                cv.put(y + 1, ix, f"{fmt_tok(top)}/min", R.FAINT)
-            cv.put(y + h - 2, ix, "−60m", R.FAINT)
-            cv.put(y + h - 2, ix + gw - 3, "now", R.FAINT)
+        self.token_graph(y + 1, ix, gw, ih, u.history)
         sx = ix + gw + 1
+        for row in range(ih):
+            cv.put(y + 1 + row, sx - 1, "│", R.FAINT)
         usd_hr = t.usd_hr
         partial = t.m5.tokens and t.m5.unpriced_share > 0
         rows = [
@@ -624,7 +1176,8 @@ class Painter:
             rows = rows[:4]
         for i, (k, v, col, bold) in enumerate(rows[:ih]):
             cv.put(y + 1 + i, sx, k, R.DIM)
-            cv.put(y + 1 + i, sx + sw - cells(v), clip(v, sw - 7), col, bold)
+            v = clip(v, sw - len(k) - 1)
+            cv.put(y + 1 + i, sx + sw - cells(v), v, col, bold)
         line = y + 1 + len(rows)
         for b in BUCKETS:
             if line >= y + h - 1:
@@ -639,6 +1192,12 @@ class Painter:
         if line < y + h - 1:
             meta = f"prices {u.prices}" + (f" · cursor {fmt_age(u.cursor_age)}" if u.cursor_age is not None else "")
             cv.put(line, sx, clip(meta, sw), _state_color("ready" if u.prices == "loaded" else "partial"))
+
+    @staticmethod
+    def _rate(win) -> str:
+        if not win.any_priced:
+            return "—"
+        return fmt_usd(win.known_usd * 12) + ("*" if win.unpriced_share else "")
 
     @staticmethod
     def _usd(win) -> str:
@@ -656,7 +1215,10 @@ class Painter:
             return -1, 0
         sel = st.sel.get(name)
         idx = ids.index(sel) if sel in ids else 0
-        st.sel[name] = ids[idx]
+        if name != "procs" or sel in ids:
+            st.sel[name] = ids[idx]
+        else:
+            st.sel.pop(name, None)
         off = st.offset.get(name, 0)
         if idx < off:
             off = idx
@@ -666,10 +1228,10 @@ class Painter:
         st.offset[name] = off
         return idx, off
 
-    def procs_box(self, y: int, x: int, w: int, h: int, compact: bool = False) -> None:
+    def procs_box(self, y: int, x: int, w: int, h: int) -> None:
         cv, snap, st = self.cv, self.sys, self.s
         sort_label = "cpu ↓" if st.sort == "cpu" else "mem ↓"
-        box(cv, y, x, w, h, "proc", "2")
+        box(cv, y, x, w, h, "Processes", "2", color=R.CYAN if st.focus == "procs" else R.BORDER)
         tag(cv, y, x + w - 4 - cells(sort_label), sort_label, fg=R.TITLE, bold=True)
         if snap is None:
             return
@@ -733,13 +1295,15 @@ class Painter:
                 cv.fill_bg(yy, ix, iw, R.SELECT_BG)
         pos = f"{idx + 1 if idx >= 0 else 0}/{len(procs)}"
         cv.put(y + h - 1, x + w - 2 - cells(pos), pos, R.DIM)
-        hint = "↑↓ select · s sort · / filter · ? help" if not compact else "s sort · / filter"
-        if w > cells(hint) + cells(pos) + 6:
-            tag(cv, y + h - 1, x + 2, hint, fg=R.DIM)
 
-    def agents_box(self, y: int, x: int, w: int, h: int, compact: bool = False, wide: bool = False) -> None:
+    def agents_box(self, y: int, x: int, w: int, h: int) -> None:
         cv, st = self.cv, self.s
-        box(cv, y, x, w, h, "agents", "3")
+        u = self.usage
+        if u.total and u.status == "ready":
+            pace = f"{fmt_tok(u.total.tpm)}/min {self._rate(u.total.m5)}/h"
+        else:
+            pace = self._usage_tag()[0]
+        box(cv, y, x, w, h, "Agents", "3", right=pace, color=R.CYAN if st.focus == "agents" else R.BORDER)
         ix, iw = x + 1, w - 2
         lines: list = []  # (identity or None, draw(yy))
         agents = [a for a in self.m.agents if _matches(st, a.tool, a.pid)]
@@ -806,7 +1370,7 @@ class Painter:
             if show_rss:
                 cv.put(yy, xx, rjust("RSS", 6), R.TITLE, True)
                 xx += 7
-            cv.put(yy, xx, "state", R.TITLE, True)
+            cv.put(yy, xx, "state", R.TITLE, True, ix + iw - xx)
         lines.append((None, colhead))
         for a in clients + services:
             lines.append((("agent", a.pid, a.create), agent_row(a)))
@@ -839,31 +1403,60 @@ class Painter:
                     jc = {"running": R.GREEN, "needs input": R.AMBER, "failed": R.RED, "unknown": R.AMBER}.get(j.state, R.DIM)
                     cv.put(yy, ix + 13, ljust(j.state + (" (stale)" if stale else ""), 18), R.AMBER if stale else jc)
                     upd = j.updated.timestamp() if j.updated else None
-                    cv.put(yy, ix + 32, f"upd {fmt_age(self.now - upd)}" if upd else "", R.DIM)
+                    cv.put(yy, ix + 32, f"upd {fmt_age(self.now - upd)}" if upd else "", R.DIM, maxw=iw - 32)
                 lines.append(((j.provider, j.id), job_line))
-        # metered sessions
-        u = self.usage
+        # Metering is journal evidence, never inferred from process names.
+        local_end = len(lines)
         sessions = [s for s in u.sessions if _matches(st, s.bucket, s.source, s.model, s.key)]
-        lines.append((None, header("metered", R.CYAN, "Tokenwatch buckets · last hour")))
+        if st.session_order == "Pace":
+            sessions.sort(key=lambda s: s.m5.tokens, reverse=True)
+        elif st.session_order == "Spend":
+            sessions.sort(key=lambda s: (s.h1.any_priced, s.h1.known_usd), reverse=True)
+        lines.append((None, header("metered", R.AMBER, "5m pace · 1h value · * partial")))
         if u.status == "unavailable":
             lines.append((None, lambda yy: cv.put(yy, ix + 1, clip(u.reason, iw - 2), R.RED)))
         elif not sessions:
-            lines.append((None, lambda yy: cv.put(yy, ix + 1, "indexing journals…" if u.status == "indexing" else "no metered usage in the last hour", R.DIM)))
-        for s in sessions:
-            def sess_line(yy, s=s):
+            msg = "indexing journals…" if u.status == "indexing" else "no matching sessions in the last hour"
+            lines.append((None, lambda yy: cv.put(yy, ix + 1, msg, R.DIM, maxw=iw - 2)))
+        else:
+            cols = [("source", 7), ("key", 6), ("tok/min", 8), ("$/hr", 9)]
+            if iw >= 45:
+                cols.append(("1h $", 9))
+            if iw >= 51:
+                cols.append(("age", 5))
+            if iw >= 61:
+                cols.append(("1h tok", 8))
+            if iw >= 73:
+                cols.append(("fresh/min", 9))
+            remain = iw - sum(width + 1 for _, width in cols)
+            if remain >= 6:
+                cols.append(("model", remain))
+
+            def session_line(yy, s=None):
                 xx = ix
-                cv.put(yy, xx, ljust(s.bucket, 7), BUCKET_COLOR.get(s.bucket, R.MAIN))
-                xx += 8
-                cv.put(yy, xx, ljust(s.source, 7), R.DIM)
-                xx += 8
-                cv.put(yy, xx, s.key, R.DIM)
-                xx += 7
-                cv.put(yy, xx, rjust(fmt_age(self.now - s.last), 4), R.GREEN if self.now - s.last < 120 else R.DIM)
-                xx += 5
-                cv.put(yy, xx, rjust(fmt_tok(s.tokens), 6), R.grad("tok", 0.7))
-                xx += 7
-                cv.put(yy, xx, clip(sanitize(s.model), ix + iw - xx), R.MAIN)
-            lines.append((("sess", s.bucket, s.source, s.key), sess_line))
+                values = {} if s is None else {
+                    "source": s.source, "key": s.key, "tok/min": fmt_tok(s.m5.tokens / 5),
+                    "$/hr": self._rate(s.m5), "1h $": self._usd(s.h1), "age": fmt_age(self.now - s.last),
+                    "1h tok": fmt_tok(s.h1.tokens), "fresh/min": fmt_tok(s.m5.fresh / 5), "model": sanitize(s.model),
+                }
+                for name, width in cols:
+                    value = values.get(name, name)
+                    align = ljust if name in ("source", "key", "model") else rjust
+                    color = R.TITLE if s is None else R.MAIN
+                    if s and name == "source":
+                        color = BUCKET_COLOR.get(s.bucket, R.MAIN)
+                    elif s and name == "tok/min":
+                        color = R.AMBER if s.m5.tokens else R.DIM
+                    elif s and name in ("1h $", "$/hr"):
+                        color = R.DIM if value == "—" else R.AMBER if "*" in value else R.GREEN
+                    cv.put(yy, xx, align(value, width), color, s is None)
+                    xx += width + 1
+
+            lines.append((None, session_line))
+            for s in sessions:
+                lines.append((("sess", s.bucket, s.source, s.key), lambda yy, s=s: session_line(yy, s)))
+        if st.metered_first:
+            lines = lines[local_end:] + lines[:local_end]
         visible = h - 2
         ids = [i for i, _ in lines if i is not None]
         idx, _ = self._list("agents", ids, visible)
@@ -897,7 +1490,9 @@ class Painter:
         cols = [("bucket", 8, False), ("model", 0, False), ("tok/min", 9, True), ("today", 9, True),
                 ("known $", 10, True), ("unpriced", 9, True)]
         fixed = sum(c[1] + 1 for c in cols if c[1])
-        mw = max(10, iw - fixed - 1)
+        while iw - fixed < 9:
+            fixed -= cols.pop()[1] + 1
+        mw = iw - fixed
         widths = [c[1] or mw for c in cols]
 
         def row(yy, vals, colors, bold=False):
@@ -941,8 +1536,8 @@ class Painter:
     # ---------------------------------------------------------------- small
     def small_summary(self) -> None:
         cv, snap, sens, u = self.cv, self.sys, self.sens, self.usage
-        w, h = cv.w, cv.h
-        box(cv, 0, 0, w, h, "agenttop", "1")
+        w, h = cv.w, self.height
+        box(cv, 1, 0, w, h, "agenttop", "1")
         if snap is None:
             return
         fans = sens.fans if sens else None
@@ -968,8 +1563,10 @@ class Painter:
         ids = [k for k, *_ in items]
         _, off = self._list("summary", ids, visible)
         for i, (k, v, c) in enumerate(items[off: off + visible]):
-            cv.put(1 + i, 2, ljust(k, 8), R.DIM)
-            cv.put(1 + i, 11, clip(v, w - 13), c)
+            cv.put(2 + i, 2, ljust(k, 8), R.DIM)
+            cv.put(2 + i, 11, clip(v, w - 13), c)
+            if self.s.sel.get("summary") == k:
+                cv.fill_bg(2 + i, 1, w - 2, R.SELECT_BG)
 
     def help_overlay(self) -> None:
         cv = self.cv
@@ -992,11 +1589,118 @@ class Painter:
 # ====================================================================== input
 
 
-LIST_FOR_VIEW = {"overview": "procs", "processes": "procs", "agents": "agents", "usage": "usage"}
+LIST_FOR_VIEW = {"overview": "procs", "processes": "procs", "agents": "agents", "usage": "usage", "fans": "fans"}
+
+
+def _cycle(items, current, step):
+    return items[(items.index(current) + step) % len(items)]
+
+
+def _change(st: State, name: str, step: int) -> None:
+    if name == "Refresh":
+        st.interval_ms = max(100, min(10000, st.interval_ms + step * 100))
+    elif name == "CPU scale":
+        st.auto_scale = not st.auto_scale
+    elif name == "Theme":
+        st.theme = _cycle(tuple(R.THEMES), st.theme, step)
+    elif name == "Symbols":
+        st.ascii = not st.ascii
+    elif name in ("Preset", "Reset layout"):
+        if name == "Reset layout":
+            st.layout, st.split, st.height_delta = "balanced", 50, 0
+        else:
+            st.layout = _cycle(LAYOUTS, st.layout, step)
+        if st.view == "overview":
+            st.focus = "agents" if st.layout == "agents" else "procs"
+    elif name == "Left width":
+        st.split = max(35, min(65, st.split + 5 * step))
+    elif name == "CPU height":
+        st.height_delta = max(-12, min(12, st.height_delta + step))
+    elif name in ("First section", "Session order"):
+        if name == "First section":
+            st.metered_first = not st.metered_first
+        else:
+            st.session_order = _cycle(("Recent", "Pace", "Spend"), st.session_order, step)
+            st.metered_first = True
+        st.sel.pop("agents", None)
+        st.offset["agents_lines"] = 0
+        if st.view in ("overview", "agents"):
+            st.focus = "agents"
+    elif name == "Process sort":
+        st.sort = "rss" if st.sort == "cpu" else "cpu"
+
+
+def _menu_key(st: State, key) -> None:
+    items = MENU[st.menu]
+    name = items[st.menu_row]
+    if name == "Refresh":
+        if isinstance(key, str) and key in "0123456789":
+            st.interval_entry = (st.interval_entry + key)[:5]
+            return
+        if key in (curses.KEY_BACKSPACE, 127, 8):
+            st.interval_entry = st.interval_entry[:-1]
+            return
+        if st.interval_entry and key in (10, 13, curses.KEY_ENTER):
+            st.interval_ms = max(100, min(10000, int(st.interval_entry)))
+            st.interval_entry = ""
+            return
+    st.interval_entry = ""
+    if key in (27, "m", "q"):
+        st.menu = ""
+    elif key in (9, curses.KEY_BTAB):
+        st.menu = _cycle(tuple(MENU), st.menu, 1 if key == 9 else -1)
+        st.menu_row = 0
+    elif key in (curses.KEY_UP, "k", curses.KEY_DOWN, "j"):
+        st.menu_row = (st.menu_row + (-1 if key in (curses.KEY_UP, "k") else 1)) % len(items)
+    elif key in (curses.KEY_LEFT, "<", "h", curses.KEY_RIGHT, ">", "l", 10, 13, curses.KEY_ENTER):
+        _change(st, name, -1 if key in (curses.KEY_LEFT, "<", "h") else 1)
+
+
+def _click(st: State, x: int, y: int) -> bool:
+    if st.help:
+        st.help = False
+        return True
+    for row, left, right, action in st.hits:
+        if row != y or not left <= x < right:
+            continue
+        st.interval_entry = ""
+        if isinstance(action, str):
+            st.editing = False
+            return handle_key(st, action)
+        kind, value, *args = action
+        if kind == "action":
+            st.menu = ""
+            return handle_key(st, value)
+        if kind == "tab":
+            st.menu, st.menu_row = value, 0
+        elif kind == "fan":
+            st.fan_index = value
+        else:
+            st.menu_row = value
+            if kind == "change":
+                _change(st, MENU[st.menu][value], args[0])
+        return True
+    return True
 
 
 def handle_key(state: State, key: int | str) -> bool:
     """Apply one keypress. Returns False to quit."""
+    if state.menu == "Main":
+        if key in (curses.KEY_DOWN, "j", 9, curses.KEY_UP, "k"):
+            step = -1 if key in (curses.KEY_UP, "k") else 1
+            state.menu_row = (state.menu_row + step) % len(MENU_ACTIONS)
+            return True
+        if key in (10, 13, curses.KEY_ENTER):
+            key = MENU_ACTIONS[state.menu_row][1]
+        if key in (27, "m"):
+            state.menu = ""
+            return True
+        if key not in ("o", "5", "f", "?", "q"):
+            return True
+        state.menu = ""
+    if state.menu:
+        _menu_key(state, key)
+        return True
     if state.help:
         state.help = False
         return True
@@ -1015,15 +1719,36 @@ def handle_key(state: State, key: int | str) -> bool:
     ch = chr(key) if isinstance(key, int) and 0 <= key < 0x110000 else key
     if ch in ("q", "Q"):
         return False
+    if ch == "f":
+        ch = "1" if state.view == "fans" else "5"
+    if state.view == "fans" and key in (curses.KEY_UP, curses.KEY_DOWN, "j", "k"):
+        state.fan_index += 1 if key in (curses.KEY_DOWN, "j") else -1
+        return True
     if ch in VIEWS:
         state.view = VIEWS[ch]
         state.focus = LIST_FOR_VIEW[state.view]
         return True
     if ch == "?":
         state.help = True
+    elif ch in ("m", "o"):
+        state.menu, state.menu_row = ("Main" if ch == "m" else "Display"), 0
+    elif ch in ("<", ">", "-", "+", "="):
+        _change(state, "Refresh", -1 if ch in ("<", "-") else 1)
+    elif ch == "p" and state.view in ("overview", "agents"):
+        _change(state, "First section", 1)
+    elif ch == "a":
+        _change(state, "Symbols", 1)
+    elif state.view == "overview" and ch == "l":
+        _change(state, "Preset", 1)
+    elif state.view == "overview" and ch in ("[", "]"):
+        _change(state, "Left width", 1 if ch == "]" else -1)
+    elif state.view == "overview" and ch in ("{", "}"):
+        _change(state, "CPU height", -1 if ch == "{" else 1)
+    elif state.view == "overview" and ch == "0":
+        _change(state, "Reset layout", 1)
     elif ch == "s":
-        state.sort = "rss" if state.sort == "cpu" else "cpu"
-    elif ch == "/":
+        _change(state, "Process sort", 1)
+    elif ch == "/" and state.view != "fans":
         state.editing = True
     elif key == 27:
         state.filter = ""
@@ -1049,6 +1774,7 @@ class Screen:
     def __init__(self, stdscr):
         self.scr = stdscr
         self.pairs: dict[tuple[int, int], int] = {}
+        self.palette = R.THEMES["Default"]
         self.color = curses.has_colors() and not os.environ.get("NO_COLOR")
         if self.color:
             curses.start_color()
@@ -1063,7 +1789,9 @@ class Screen:
         a = curses.A_BOLD if bold else 0
         if not self.color:
             return a | (curses.A_REVERSE if bg != -1 else 0)
-        if not self.full:
+        if self.full:
+            fg, bg = self.palette.get(fg, fg), self.palette.get(bg, bg)
+        else:
             fg = R.basic_color(fg)
             bg = -1 if bg == -1 else 0
             if bg == 0:
@@ -1100,6 +1828,8 @@ def run(stdscr, mon: Monitor) -> None:
     curses.set_escdelay(25)
     curses.curs_set(0)
     stdscr.keypad(True)
+    curses.mouseinterval(0)
+    curses.mousemask(curses.BUTTON1_PRESSED)
     scr = Screen(stdscr)
     uni = unicode_ok()
     state = State()
@@ -1108,22 +1838,40 @@ def run(stdscr, mon: Monitor) -> None:
         now = time.monotonic()
         if now >= next_tick:
             mon.tick()
-            next_tick += 1.0
+            interval = state.interval_ms / 1000
+            next_tick += interval
             if next_tick <= now:  # skip missed ticks instead of bursting
-                next_tick = now + 1.0
+                next_tick = now + interval
         h, w = stdscr.getmaxyx()
-        cv = Canvas(w, h, uni)
+        cv = Canvas(w, h, uni and not state.ascii)
         Painter(mon, state, cv).draw()
+        scr.palette = R.THEMES[state.theme]
         scr.blit(cv)
-        stdscr.timeout(max(1, int((next_tick - time.monotonic()) * 1000)))
+        wait = next_tick - time.monotonic()
+        if state.view == "fans":
+            wait = min(wait, SENSOR_SEC)
+        stdscr.timeout(max(1, int(wait * 1000)))
         try:
             key = stdscr.get_wch()
         except curses.error:
             continue
         if key == curses.KEY_RESIZE:
             continue
-        if not handle_key(state, key if isinstance(key, int) else (ord(key) if len(key) == 1 and ord(key) < 32 else key)):
-            return
+        previous = state.interval_ms
+        if key == curses.KEY_MOUSE:
+            try:
+                _, x, y, _, buttons = curses.getmouse()
+            except curses.error:
+                continue
+            if buttons & curses.BUTTON1_PRESSED and not _click(state, x, y):
+                return
+        else:
+            if isinstance(key, str) and ord(key) < 32:
+                key = ord(key)
+            if not handle_key(state, key):
+                return
+        if previous != state.interval_ms:
+            next_tick = time.monotonic() + state.interval_ms / 1000
 
 
 def once(mon: Monitor, width: int, height: int, wait: float = 5.0) -> str:

@@ -68,6 +68,8 @@ class SystemSnapshot:
     wall: float
     cpu_total: float | None
     per_core: tuple[float, ...]
+    cpu_user: float | None
+    cpu_sys: float | None
     load: tuple[float, float, float]
     mem_total: int
     mem_used: int
@@ -181,7 +183,9 @@ class SystemSampler:
         self.last_t: float | None = None
         self.prev_disk: dict = {}
         self.prev_net: dict = {}
-        self.hist = {k: History() for k in ("cpu", "mem", "swap", "net_rx", "net_tx", "disk_r", "disk_w", "gpu")}
+        self.hist = {k: History() for k in ("time", "cpu", "cpu_sys", "mem", "swap", "net_rx", "net_tx",
+                                            "disk_r", "disk_w", "gpu")}
+        self.prev_times = psutil.cpu_times()
         self.core_hist: list[History] = []
         self.boot = psutil.boot_time()
         psutil.cpu_percent(percpu=True)  # prime nonblocking deltas
@@ -195,6 +199,13 @@ class SystemSampler:
         per_core = tuple(psutil.cpu_percent(percpu=True))
         total = psutil.cpu_percent()
         cpu_total = None if first else total
+        times = psutil.cpu_times()
+        span = sum(times) - sum(self.prev_times)
+        cpu_user = cpu_sys = None
+        if not first and span > 0:
+            cpu_user = 100 * (times.user + times.nice - self.prev_times.user - self.prev_times.nice) / span
+            cpu_sys = 100 * (times.system - self.prev_times.system) / span
+        self.prev_times = times
         while len(self.core_hist) < len(per_core):
             self.core_hist.append(History())
         for h, v in zip(self.core_hist, per_core):
@@ -224,7 +235,8 @@ class SystemSampler:
         tx = sum(r[1] for r in nrates.values()) if nrates else None
         procs = self.procs.update(self.scan(), now)
         used = vm.total - vm.available
-        for k, v in (("cpu", cpu_total), ("mem", 100.0 * used / vm.total if vm.total else None),
+        for k, v in (("time", now), ("cpu", cpu_total), ("cpu_sys", cpu_sys),
+                     ("mem", 100.0 * used / vm.total if vm.total else None),
                      ("swap", sw.percent if sw.total else None), ("net_rx", rx), ("net_tx", tx),
                      ("disk_r", dr), ("disk_w", dw)):
             self.hist[k].push(v)
@@ -232,6 +244,7 @@ class SystemSampler:
         history["cores"] = [h.values() for h in self.core_hist]
         return SystemSnapshot(
             t=now, wall=time.time(), cpu_total=cpu_total, per_core=per_core if not first else tuple(),
+            cpu_user=cpu_user, cpu_sys=cpu_sys,
             load=os.getloadavg(), mem_total=vm.total, mem_used=used, mem_available=vm.available,
             mem_wired=getattr(vm, "wired", None), mem_compressed=None,
             swap_total=sw.total, swap_used=sw.used, battery=battery, disk_used=disk_used, disk_total=disk_total,
