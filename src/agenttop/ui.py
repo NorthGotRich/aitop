@@ -11,6 +11,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from agenthealth.live import Live
+
 from . import config
 from . import layout as L
 from . import render as R
@@ -116,6 +118,8 @@ HELP = [
 class SensorThread:
     def __init__(self):
         self.sensors = MacSensors()
+        self.health = ()
+        self.classifier = Live()
         self.latest: SensorSnapshot | None = None
         self.history: deque[SensorSnapshot] = deque(maxlen=150)
         self.stop = threading.Event()
@@ -130,6 +134,7 @@ class SensorThread:
                 sample = self.sensors.sample()
                 self.history.append(sample)
                 self.latest = sample
+                self.health = self.classifier.poll(sample)
                 self.stop.wait(SENSOR_SEC)
         finally:
             self.sensors.close()
@@ -543,6 +548,16 @@ class Painter:
 
     def view_agents(self) -> None:
         w, h = self.cv.w, self.height
+        rows = getattr(self.m.sensors, "health", ())
+        count = min(len(rows), max(0, h - 12))
+        if count:
+            h -= count + 2
+            box(self.cv, h + 1, 0, w, count + 2, "Session health")
+            pw = min(24, max(8, w // 5))
+            for y, row in enumerate(rows[:count], h + 2):
+                project = ljust(clip(sanitize(row.project), pw), pw)
+                line = f"{row.provider:<7} {project}  {row.status:<13}  {sanitize(row.cause)}"
+                self.cv.put(y, 2, line, R.MAIN, maxw=w - 4)
         if w >= 100:
             lw = int(w * 0.56)
             self.agents_box(1, 0, lw, h)
