@@ -175,6 +175,30 @@ def scan_processes():
         yield p.info
 
 
+def cpu_usage(prev, cur, last_cores, last_total):
+    """Per-core and host (busy, user, system) % from per-core tick counters.
+
+    macOS refreshes the aggregate `cpu_times()` coarsely, so sub-second deltas of it often read as 0%.
+    Per-core counters advance continuously; the host figures are their sum. A core whose counters did
+    not move since the previous sample keeps its last value instead of reporting a false 0%."""
+    cores = []
+    busy = user = system = span = 0.0
+    for i, (a, b) in enumerate(zip(prev, cur)):
+        d_total = sum(b) - sum(a)
+        if d_total <= 0:
+            cores.append(last_cores[i] if i < len(last_cores) else 0.0)
+            continue
+        d_idle = b.idle - a.idle
+        cores.append(max(0.0, min(100.0, 100.0 * (1 - d_idle / d_total))))
+        span += d_total
+        busy += d_total - d_idle
+        user += (b.user + b.nice) - (a.user + a.nice)
+        system += b.system - a.system
+    if span <= 0:
+        return tuple(cores), last_total
+    return tuple(cores), (100 * busy / span, 100 * user / span, 100 * system / span)
+
+
 class SystemSampler:
     def __init__(self, clock=time.monotonic, scan=scan_processes):
         self.clock = clock
@@ -185,27 +209,23 @@ class SystemSampler:
         self.prev_net: dict = {}
         self.hist = {k: History() for k in ("time", "cpu", "cpu_sys", "mem", "swap", "net_rx", "net_tx",
                                             "disk_r", "disk_w", "gpu")}
-        self.prev_times = psutil.cpu_times()
+        self.prev_times = psutil.cpu_times(percpu=True)
         self.core_hist: list[History] = []
+        self.core_last: list[float] = []
+        self.cpu_last: tuple[float, float, float] | None = None
         self.boot = psutil.boot_time()
-        psutil.cpu_percent(percpu=True)  # prime nonblocking deltas
-        psutil.cpu_percent()
 
     def sample(self) -> SystemSnapshot:
         now = self.clock()
         elapsed = now - self.last_t if self.last_t is not None else 0.0
         first = self.last_t is None
         self.last_t = now
-        per_core = tuple(psutil.cpu_percent(percpu=True))
-        total = psutil.cpu_percent()
-        cpu_total = None if first else total
-        times = psutil.cpu_times()
-        span = sum(times) - sum(self.prev_times)
-        cpu_user = cpu_sys = None
-        if not first and span > 0:
-            cpu_user = 100 * (times.user + times.nice - self.prev_times.user - self.prev_times.nice) / span
-            cpu_sys = 100 * (times.system - self.prev_times.system) / span
-        self.prev_times = times
+        times = psutil.cpu_times(percpu=True)
+        per_core, total = cpu_usage(self.prev_times, times, self.core_last, self.cpu_last)
+        self.prev_times, self.core_last = times, list(per_core)
+        if total is not None:
+            self.cpu_last = total
+        cpu_total, cpu_user, cpu_sys = (None, None, None) if first or total is None else total
         while len(self.core_hist) < len(per_core):
             self.core_hist.append(History())
         for h, v in zip(self.core_hist, per_core):

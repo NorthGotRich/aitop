@@ -49,6 +49,24 @@ class ProcTrackerTest(unittest.TestCase):
         self.assertEqual([p.pid for p in sort_procs(procs, "rss")], [4, 2, 1, 3])
 
 
+class CpuUsageTest(unittest.TestCase):
+    def test_host_usage_comes_from_moving_cores_and_stale_core_keeps_last_value(self):
+        from collections import namedtuple
+
+        from agenttop.system import cpu_usage
+        T = namedtuple("T", "user nice system idle")
+        prev = [T(10, 0, 5, 85), T(20, 0, 0, 80)]
+        cur = [T(16, 0, 7, 87), T(20, 0, 0, 80)]  # core 0: 8 of 10 ticks busy; core 1 counters did not move
+        cores, total = cpu_usage(prev, cur, [0.0, 42.0], None)
+        self.assertAlmostEqual(cores[0], 80.0)
+        self.assertEqual(cores[1], 42.0)  # not a false 0%
+        busy, user, system = total
+        self.assertAlmostEqual(busy, 80.0)
+        self.assertAlmostEqual(user, 60.0)
+        self.assertAlmostEqual(system, 20.0)
+        self.assertEqual(cpu_usage(prev, prev, [5.0, 6.0], (1.0, 2.0, 3.0)), ((5.0, 6.0), (1.0, 2.0, 3.0)))
+
+
 class ClassifyTest(unittest.TestCase):
     def test_known_clients(self):
         cases = [
