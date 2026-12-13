@@ -88,6 +88,27 @@ class ConfigTest(unittest.TestCase):
             f.write_text("not json")
             config.load(State(), f)  # ignored, no exception
 
+    def test_accounts_persist_and_hand_edited_keys_survive(self):
+        import json
+
+        from agenttop.ui import State
+
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "config.json"
+            custom = [{"name": "acme", "url": "https://api.acme.dev/u", "windows": []}]
+            f.write_text(json.dumps({"custom_limits": custom, "accounts": {"claude": 1}}))
+            s = State()
+            config.load(s, f)
+            self.assertEqual(s.accounts, {})  # malformed mapping ignored
+            s.accounts = {"claude": "app", "openrouter": "token"}
+            config.save(s, f)
+            data = json.loads(f.read_text())
+            self.assertEqual(data["custom_limits"], custom)
+            self.assertNotIn("prompt_buf", data)  # token entry is never persisted
+            loaded = State()
+            config.load(loaded, f)
+            self.assertEqual(loaded.accounts, {"claude": "app", "openrouter": "token"})
+
 
 if __name__ == "__main__":
     unittest.main()

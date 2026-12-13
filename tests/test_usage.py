@@ -62,7 +62,8 @@ def fake_monitor(usage=None):
     return SimpleNamespace(
         sys=None, sensors=SimpleNamespace(latest=None), usage=SimpleNamespace(snapshot=usage or UsageSnapshot("indexing")),
         cloud=SimpleNamespace(snapshot=lambda: ()), agents=[], detector=SimpleNamespace(owner={}, root_of={}),
-        fan_hist=History(), power_hist=History(), agent_hist={}, brand="M5", model="Mac17,2")
+        fan_hist=History(), power_hist=History(), agent_hist={}, brand="M5", model="Mac17,2",
+        limits=SimpleNamespace(snapshot=lambda: {}, providers=[]), offline=True)
 
 
 @unittest.skipIf(TW is None, f"Tokenwatch unavailable: {TW_REASON}")
@@ -268,6 +269,10 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(session.m5.unpriced_share, 0.5)
         self.assertAlmostEqual(session.m5.known_usd * 12, 1.2)
         self.assertAlmostEqual(session.h1.known_usd, 0.35)
+        self.assertEqual(session.today.tokens, 3000)
+        late = model.snapshot(920 + 3700)  # idle for over an hour: still listed for today, with no 1 h usage
+        if late.day_start <= 600:
+            self.assertEqual((late.sessions[0].h1.tokens, late.sessions[0].today.tokens), (0, 3000))
         self.assertEqual(sum(session.history), 3000)
         self.assertEqual(snapshot.total.h1.tokens, 4000)
         self.assertEqual(model.snapshot(1300).sessions[0].m5.tokens, 0)

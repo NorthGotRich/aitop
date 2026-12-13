@@ -7,7 +7,7 @@ burn/spend on one screen.
 uv sync --locked
 uv run agenttop              # interactive dashboard
 uv run agenttop --once       # one plain-text screen (default when not attached to a TTY)
-uv run agenttop --offline    # never contact cloud providers
+uv run agenttop --offline    # never contact cloud providers or limit endpoints
 uv run agenttop --tokenwatch /abs/path/tokenwatch.py
 ```
 
@@ -20,24 +20,49 @@ Tokenwatch checkout at `~/Projects/tokenwatch/tokenwatch.py`.
 
 | Panel | Contents |
 |---|---|
-| ¹ cpu | Total CPU braille graph mirrored with GPU utilization, per-core sparklines, CPU/GPU die temperature, system power, load average, fan RPM, battery, uptime |
+| ¹ cpu | Total CPU braille graph mirrored with GPU utilization, user/system split, per-core meters and sparklines, performance/efficiency cluster temperatures, system power with adapter and battery rails, battery state, load average, GPU renderer/tiler/VRAM, uptime |
 | mem | Used / available / wired memory, swap, data volume |
 | net | `en*` links with a routable address: down/up graph, current and peak rates, totals, disk read/write |
-| ⁴ token burn | Per-minute tokens over the last hour, 5-minute tokens/min, fresh tokens/min (no cache reads), equivalent $/hr, last hour and today, per Tokenwatch bucket |
+| ⁴ token burn | Provider-stacked tokens per minute over the last hour; 5 min / 1 hour / today pace, $/hour, spend and cache share; provider shares; current 5-hour block and plan-limit summary |
+| limits | Plan windows per provider (5-hour, weekly, billing cycle, monthly quotas): % used, projection to reset, time to reset. Live for connected accounts, otherwise from local logs |
 | ² proc | All readable processes with CPU sparkline, threads, user, RSS and the agent tree each belongs to |
-| ³ agents | Local agent clients and services (self vs tree CPU), cloud jobs, recently metered sessions |
+| ³ agents | Local agent clients and services (self vs tree CPU), cloud jobs, metered sessions active today with 5-minute pace, $/hr, today and last-hour totals |
+| ⁵ fans | Every SMC fan: RPM against target and rated range, history, temperatures and power |
 
-Views: `1` overview, `2` processes, `3` agents with a per-agent process tree, `4` usage by provider and model, `5` or `f` fans and thermals.
+Views: `1` overview, `2` processes, `3` agents with a per-agent process tree or session detail, `4` usage (burn, pace & limits, provider/model table), `5` or `f` fans and thermals.
 Keys: `↑↓`/`j k` select, `Tab` switches the overview list, `s` CPU/RSS sort, `/` filter, `Esc` clear, `?` help, `q` quit.
 
-Click the top-right `-` / `+` or press those keys to change the system sampling interval in 100 ms steps. Click the number or press `o` to type a value and press Enter. Faster refresh uses more CPU.
+Click the top-right `-` / `+` or press those keys to change the sampling interval: 50 ms steps below 0.5 s, down to 50 ms. Click the number or press `o` to type a value and press Enter. Faster refresh uses more CPU. Sensors sample every second.
 
-Click Menu or press `m` for Options, Fans & thermals, Help and Quit. In Options, click tabs and arrows, or use `Tab` to change pages, `↑↓` to select a row, `←→` to change it, and `Esc` to close. Changes last for the session.
+Press `m` for the menu, `o` for Options. Options has tabs (general, cpu, layout, agents, accounts); `Tab` or `1`–`5` change tab, `↑↓` select, `←→` change, `Esc` closes. Every change is saved to `~/.config/agenttop/config.json` (`$XDG_CONFIG_HOME` honored).
 
-- **Display:** Refresh ranges from 100–10000 ms. `<` / `>` also adjust it. This changes the system sample rate, not sensor, journal or cloud polling. Choose Default, Glacier, Ember or Orchid on 256-color terminals. Auto-scale CPU/GPU independently, or press `a` for ASCII.
-- **Layout:** `l` cycles balanced, tall processes, tall agents, stacked full-width lists, lists without burn, telemetry without lists, and Studio with charts on the left and tables on the right. `[` / `]` resize columns, `{` / `}` resize CPU, and `0` resets the layout. Below 80×24 the overview becomes a scrollable summary.
-- **Fans:** Click Fans or press `5` to see Apple SMC access status, fan RPM, die temperatures and system power. Use `↑↓` to select a fan. Sensors sample every two seconds. Monitoring is read-only; macOS controls fan speeds.
-- **Agents:** `p` moves metered sessions above local processes. Sort the 20 most recent sessions by recency, five-minute token pace or known hourly spend. View `3` at 100 columns or wider shows the selected session's minute history, cache-read share, fresh tokens, event count and price coverage. The header is the overall rate, not a sum of visible rows. `$/hr` extrapolates the last five minutes; `1h $` covers the actual trailing hour.
+- **Themes:** Default, Nord, Gruvbox, Dracula, Tokyo Night, Catppuccin Mocha, One Dark, Solarized Dark, Everforest, Rosé Pine, Kanagawa, Matrix, Monochrome, and the light themes Solarized Light, Catppuccin Latte and GitHub Light (light themes always paint their background). Graph symbols: braille, block or tty.
+- **Layout:** `l` cycles balanced, processes, agents, stacked, lists, telemetry and studio. Every panel can be hidden in Options › layout; the rest reflow. `[` / `]` resize columns, `{` / `}` resize CPU, `0` resets.
+- **Agents:** `p` moves metered sessions above local processes. When the panel is short and unfocused, services, idle sessions and unconfigured cloud sources fold into summary lines; `Tab` focuses it and shows everything.
+- **Usage view:** 5-hour block with end-of-block projection; today / 7-day / 30-day pace, month-to-date and projection with a 30-day spark (Tokenwatch's log cache, read in memory only); plan limits.
+
+## Live plan limits (opt-in)
+
+Options › accounts connects providers so their plan limits refresh live (every 5–300 s, default 15 s, plus a re-read whenever local logs show new usage for that provider, at most every 5 s):
+
+| Provider | App login (reused, read-only) | Or paste |
+|---|---|---|
+| Claude | Claude Code's Keychain item | OAuth access token |
+| Codex | `~/.codex/auth.json` | ChatGPT access token [+ account id] |
+| Cursor | Tokenwatch's cookie (`CURSOR_SESSION_TOKEN` / `~/.config/tokenwatch/cursor_token`) | `WorkosCursorSessionToken` cookie |
+| GitHub Copilot | `gh auth token` | GitHub token |
+| OpenRouter | — | API key |
+
+`←→` picks the source, `Enter` pastes a token (stored in the macOS Keychain, service `agenttop`), `d` forgets it, `r` refreshes now. Logins are never refreshed or rewritten; an expired one is reported. Claude, Codex, Cursor and Copilot use the internal endpoints their own apps call, which may change without notice. Failed reads keep the last numbers marked stale; rejected logins show an error.
+
+Any other provider with a JSON usage endpoint can be added by hand to `config.json`:
+
+```json
+"custom_limits": [{"name": "acme", "url": "https://api.acme.dev/v1/usage", "header": "Authorization", "prefix": "Bearer ",
+  "windows": [{"label": "daily", "used": "data.used", "limit": "data.limit", "resets_at": "data.reset", "window_s": 86400}]}]
+```
+
+Window values are dotted paths into the response (`used_pct`, or `used` + `limit`). It then appears in Options › accounts for a pasted token.
 
 ## Readings
 
@@ -66,7 +91,7 @@ Remote jobs without a local PID are listed when a dedicated read-only token is e
 | `AGENTTOP_GITHUB_TOKEN` | GitHub Copilot agent tasks; token needs *Agent tasks: read* |
 
 Only provider, ID, state and timestamps are kept. Polls every 30 s, backs off on errors, pauses on 401/403.
-Existing CLI logins, keychains and browser cookies are never read.
+Cloud agents never read existing CLI logins, keychains or browser cookies (only live plan limits do, when you opt in).
 
 ## Development
 

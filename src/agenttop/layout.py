@@ -1,12 +1,12 @@
 """Declarative panel layouts: presets are trees of rows/columns; hidden or cramped panels reflow."""
 from __future__ import annotations
 
-BOXES = ("cpu", "mem", "net", "burn", "proc", "agents", "fans")
-BOX_NAMES = {"cpu": "CPU", "mem": "Memory", "net": "Network", "burn": "Token burn", "proc": "Processes",
-             "agents": "Agents", "fans": "Fans"}
-MIN_H = {"cpu": 6, "mem": 7, "net": 6, "burn": 6, "proc": 6, "agents": 6, "fans": 5}
+BOXES = ("cpu", "mem", "net", "burn", "limits", "proc", "agents", "fans")
+BOX_NAMES = {"cpu": "CPU", "mem": "Memory", "net": "Network", "burn": "Token burn", "limits": "Limits",
+             "proc": "Processes", "agents": "Agents", "fans": "Fans"}
+MIN_H = {"cpu": 6, "mem": 7, "net": 6, "burn": 6, "limits": 4, "proc": 6, "agents": 6, "fans": 5}
 MIN_W = 28
-DROP_ORDER = ("fans", "net", "mem", "burn", "agents", "proc", "cpu")  # first to go when space runs out
+DROP_ORDER = ("fans", "net", "limits", "mem", "burn", "agents", "proc", "cpu")  # first to go when space runs out
 
 
 def _l(box, weight=1.0):
@@ -23,19 +23,22 @@ def _col(weight, *children):
 
 # Weight "split"/"rest" share a row by the user's split percentage; "cpu" is the CPU panel's fixed height.
 PRESETS = {
-    "balanced": _col(1, _l("cpu", "cpu"), _row(1, _l("mem"), _l("net"), _l("burn", 2)),
+    "balanced": _col(1, _l("cpu", "cpu"), _row(1, _l("mem"), _l("net"), _l("burn", 2), _l("limits", 1.6)),
                      _row(2, _l("proc", "split"), _col("rest", _l("agents", 3), _l("fans", 2)))),
     "processes": _col(1, _l("cpu", "cpu"),
-                      _row(1, _col("split", _row(3, _l("mem"), _l("net")), _l("burn", 2), _l("agents", 3), _l("fans", 2)),
+                      _row(1, _col("split", _row(3, _l("mem"), _l("net")), _l("burn", 2), _l("limits", 2),
+                                   _l("agents", 3), _l("fans", 2)),
                            _l("proc", "rest"))),
     "agents": _col(1, _l("cpu", "cpu"),
                    _row(1, _col("split", _row(2, _l("mem"), _l("net")), _l("burn", 2), _l("proc", 3)),
-                        _col("rest", _l("agents", 3), _l("fans", 2)))),
-    "stacked": _col(1, _l("cpu", "cpu"), _l("burn", 1), _l("proc", 2), _l("agents", 2), _l("fans", 1)),
-    "lists": _col(1, _l("cpu", "cpu"), _row(1, _l("proc", "split"), _col("rest", _l("agents", 3), _l("fans", 2)))),
-    "telemetry": _col(1, _l("cpu", "cpu"), _row(1, _l("mem"), _l("net")), _row(1, _l("burn", 3), _l("fans", 2))),
+                        _col("rest", _l("agents", 3), _l("limits", 2), _l("fans", 2)))),
+    "stacked": _col(1, _l("cpu", "cpu"), _l("burn", 1), _l("limits", 1), _l("proc", 2), _l("agents", 2), _l("fans", 1)),
+    "lists": _col(1, _l("cpu", "cpu"), _row(1, _l("proc", "split"),
+                                            _col("rest", _l("agents", 3), _l("limits", 2), _l("fans", 2)))),
+    "telemetry": _col(1, _l("cpu", "cpu"), _row(1, _l("mem"), _l("net")),
+                      _row(1, _l("burn", 3), _l("limits", 2), _l("fans", 2))),
     "studio": _col(1, _l("cpu", "cpu"),
-                   _row(1, _col("split", _row(3, _l("mem"), _l("net")), _l("burn", 2)),
+                   _row(1, _col("split", _row(3, _l("mem"), _l("net")), _l("burn", 2), _l("limits", 2)),
                         _col("rest", _l("proc", 2), _l("agents", 2), _l("fans", 1.5)))),
 }
 

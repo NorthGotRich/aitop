@@ -26,6 +26,7 @@ CURSOR_REMERGE = 60.0
 CURSOR_LOOKBACK = timedelta(hours=6, minutes=3)
 HISTORY_EVERY = 600.0  # seconds between 30-day rescans (Tokenwatch's log cache makes unchanged files free)
 HISTORY_DAYS = 31
+SESSIONS_MAX = 40
 HIST_MIN = 60
 
 
@@ -166,6 +167,7 @@ class Session:
     m5: Window
     h1: Window
     history: tuple[int, ...]
+    today: Window = Window()
 
 
 @dataclass(frozen=True)
@@ -292,11 +294,11 @@ class UsageModel:
                     bhist[r.bucket][i] += r.total
         # Unidentified events count toward provider totals, not a fake session.
         grouped: dict[tuple[str, str, str], list[Row]] = {}
-        for r in h1:
+        for r in self._since(min(midnight, now - 3600)):  # every session active today or in the last hour
             if r.session:
                 grouped.setdefault((r.bucket, r.source, r.session), []).append(r)
         sessions = []
-        for key, events in sorted(grouped.items(), key=lambda item: item[1][-1].ts, reverse=True)[:20]:
+        for key, events in sorted(grouped.items(), key=lambda item: item[1][-1].ts, reverse=True)[:SESSIONS_MAX]:
             bucket, source, session = key
             last = events[-1]
             minutes = [0] * HIST_MIN
@@ -305,7 +307,9 @@ class UsageModel:
                 if 0 <= i < HIST_MIN:
                     minutes[i] += event.total
             sessions.append(Session(bucket, source, last.model, short_key(session), last.ts,
-                                    summarize(r for r in events if r.ts >= now - 300), summarize(events), tuple(minutes)))
+                                    summarize(r for r in events if r.ts >= now - 300),
+                                    summarize(r for r in events if r.ts >= now - 3600), tuple(minutes),
+                                    summarize(r for r in events if r.ts >= midnight)))
         groups: dict[tuple, list[Row]] = {}
         for r in today:
             groups.setdefault((r.bucket, r.model), []).append(r)
