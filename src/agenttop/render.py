@@ -172,8 +172,8 @@ def apply_theme(name: str) -> None:
             GRADIENTS[key] = theme["gradients"].get({"gpu": "up", "swap": "temp", "disk": "mem"}[key], GRADIENTS[key])
     BASIC.clear()
     if name == "Monochrome":
-        PROVIDERS.update(claude=254, codex=246, cursor=250, copilot=252, openrouter=248)
-        # Several roles share the same gray. Don't remap those grays to red/green in basic terminals.
+        # Providers are the only accents; everything else stays gray, also in 8-color terminals.
+        PROVIDERS.update(_DEFAULT_PROVIDERS)
         BASIC.update((i, 7) for i in range(232, 256))
         return
     if theme:

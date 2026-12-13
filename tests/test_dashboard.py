@@ -62,7 +62,8 @@ class DashboardTest(unittest.TestCase):
             Painter(fake_monitor(), state, cv).commands()
             self.assertIn('Esc clear' if state.editing else '? help  q quit', cv.text())
             self.assertTrue(all(bg == -1 and R.basic_color(fg) == 7 for fg, _, bg in cv.st[-1]))
-        self.assertTrue(all(232 <= color <= 255 for color in R.PROVIDERS.values()))
+        self.assertEqual(R.PROVIDERS["claude"], 209)  # provider colors are the only accents
+        self.assertTrue(all(232 <= c <= 255 for c in (R.MAIN, R.TITLE, R.HOTKEY, R.GREEN, R.AMBER, R.RED)))
 
     def test_pace_and_partial_rate_survive_compact_width(self):
         model = UsageModel()
