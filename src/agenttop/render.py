@@ -121,9 +121,10 @@ THEMES = {
               "gradients": {"cpu": (60, 67, 103, 110, 152, 153), "mem": (60, 66, 109, 152),
                             "down": (60, 67, 110, 153), "up": (60, 103, 146, 189),
                             "tok": (60, 103, 146, 152, 189), "temp": (66, 109, 152, 180, 175)}},
-    "Monochrome": {"BG": 233, "BORDER": 241, "TITLE": 255, "HOTKEY": 255, "MAIN": 252, "DIM": 246, "FAINT": 238,
-                   "CYAN": 250, "GREEN": 252, "AMBER": 254, "RED": 255, "SELECT_BG": 238,
-                   "gradients": {k: (240, 242, 244, 246, 248, 250, 252, 254) for k in _BASE_GRADIENTS}},
+    # Grays chosen for contrast on dark terminals (≥4.5:1 text, ≥3:1 rules, tracks and graph dots).
+    "Monochrome": {"BG": 233, "BORDER": 244, "TITLE": 255, "HOTKEY": 255, "MAIN": 252, "DIM": 249, "FAINT": 243,
+                   "CYAN": 253, "GREEN": 251, "AMBER": 255, "RED": 255, "SELECT_BG": 238,
+                   "gradients": {k: (245, 247, 249, 251, 253, 255) for k in _BASE_GRADIENTS}},
     "Paper": {"light": True, "BG": 254, "BORDER": 246, "TITLE": 233, "HOTKEY": 24, "MAIN": 236,
               "DIM": 241, "FAINT": 250, "CYAN": 24, "GREEN": 22, "AMBER": 94, "RED": 124, "SELECT_BG": 250,
               "gradients": {"cpu": (245, 243, 241, 239, 237, 235), "mem": (245, 243, 241, 239, 22),

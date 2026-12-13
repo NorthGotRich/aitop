@@ -65,6 +65,24 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(R.PROVIDERS["claude"], 209)  # provider colors are the only accents
         self.assertTrue(all(232 <= c <= 255 for c in (R.MAIN, R.TITLE, R.HOTKEY, R.GREEN, R.AMBER, R.RED)))
 
+    def test_monochrome_is_legible_on_dark_terminals(self):
+        def lum(i):
+            v = (8 + 10 * (i - 232)) / 255 if i >= 232 else None
+            return (v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4)
+
+        def contrast(fg, bg_lum):
+            a, b = lum(fg), bg_lum
+            return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+
+        ghostty = 0.0254  # relative luminance of a typical dark terminal background (#282c34)
+        theme = R.THEMES["Monochrome"]
+        for bg in (lum(theme["BG"]), ghostty, lum(theme["SELECT_BG"])):
+            for role in ("MAIN", "DIM", "TITLE", "HOTKEY", "CYAN", "GREEN", "AMBER", "RED"):
+                self.assertGreaterEqual(contrast(theme[role], bg), 4.5, role)
+        for bg in (lum(theme["BG"]), ghostty):
+            for c in (theme["BORDER"], theme["FAINT"], *{c for ramp in theme["gradients"].values() for c in ramp}):
+                self.assertGreaterEqual(contrast(c, bg), 3.0, c)
+
     def test_pace_and_partial_rate_survive_compact_width(self):
         model = UsageModel()
         model.set_rows([row(NOW - 60, 98000, rep=0.89), row(NOW - 120, 2000, bucket='codex')])
