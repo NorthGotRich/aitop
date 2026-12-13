@@ -18,6 +18,8 @@ GREEN = 78
 AMBER = 214
 RED = 203
 SELECT_BG = 236
+BG = -1  # terminal default; themes may set a solid background
+GRAPH_SYMBOL = "braille"  # "braille" | "block" | "tty"
 
 GRADIENTS = {
     "cpu": (30, 36, 37, 43, 44, 80, 116, 151, 186, 221, 215, 209, 203),
@@ -32,16 +34,59 @@ GRADIENTS = {
 }
 
 
-# Map semantic accents and graph ramps together, retaining status colors.
+ROLES = ("BORDER", "TITLE", "HOTKEY", "MAIN", "DIM", "FAINT", "CYAN", "GREEN", "AMBER", "RED", "SELECT_BG", "BG")
+_BASE_ROLES = {k: globals()[k] for k in ROLES}
+_BASE_GRADIENTS = dict(GRADIENTS)
+
+# Full themes: semantic roles plus graph ramps (xterm-256 indices). "BG" is used when Theme background is on.
 THEMES = {
     "Default": {},
-    "Glacier": {**dict.fromkeys((30, 36, 37), 31), 43: 38, CYAN: 81, 80: 117, 116: 153,
-                151: 159, 186: 195, HOTKEY: 147, BORDER: 67, SELECT_BG: 24, FAINT: 60},
-    "Ember": {30: 94, 36: 130, 37: 166, 43: 172, CYAN: 214, 80: 215, 116: 216,
-              151: 222, 186: 223, HOTKEY: 209, BORDER: 137, SELECT_BG: 52, FAINT: 95},
-    "Orchid": {30: 54, 36: 91, 37: 97, 43: 134, CYAN: 177, 80: 183, 116: 189,
-               151: 225, 186: 224, HOTKEY: 219, BORDER: 103, SELECT_BG: 53, FAINT: 60},
+    "Nord": {"BG": 236, "BORDER": 60, "TITLE": 255, "HOTKEY": 174, "MAIN": 253, "DIM": 246, "FAINT": 239,
+             "CYAN": 110, "GREEN": 108, "AMBER": 179, "RED": 131, "SELECT_BG": 238,
+             "gradients": {"cpu": (66, 67, 68, 74, 110, 109, 108, 144, 180, 179, 173, 131),
+                           "gpu": (60, 61, 67, 103, 139, 140, 176, 175), "mem": (65, 66, 108, 144, 179, 173),
+                           "down": (24, 67, 68, 110, 116, 153), "up": (96, 132, 138, 174, 175, 181),
+                           "tok": (137, 173, 179, 180, 186, 187), "temp": (66, 108, 144, 179, 173, 131)}},
+    "Gruvbox": {"BG": 235, "BORDER": 239, "TITLE": 229, "HOTKEY": 208, "MAIN": 223, "DIM": 246, "FAINT": 237,
+                "CYAN": 109, "GREEN": 142, "AMBER": 214, "RED": 167, "SELECT_BG": 237,
+                "gradients": {"cpu": (100, 106, 142, 148, 184, 214, 208, 166, 167),
+                              "gpu": (96, 132, 175, 176, 211), "mem": (64, 106, 142, 172, 208),
+                              "down": (66, 109, 108, 72), "up": (132, 168, 175, 211),
+                              "tok": (130, 166, 172, 208, 214, 220), "temp": (106, 142, 214, 208, 166, 167)}},
+    "Dracula": {"BG": 236, "BORDER": 61, "TITLE": 231, "HOTKEY": 212, "MAIN": 255, "DIM": 103, "FAINT": 239,
+                "CYAN": 117, "GREEN": 84, "AMBER": 228, "RED": 203, "SELECT_BG": 239,
+                "gradients": {"cpu": (61, 62, 98, 134, 141, 176, 212, 211, 210, 203),
+                              "gpu": (60, 97, 133, 169, 205, 212), "mem": (29, 35, 84, 120, 228, 215),
+                              "down": (25, 32, 38, 117, 159), "up": (90, 126, 162, 212, 218),
+                              "tok": (136, 178, 220, 228, 229), "temp": (84, 120, 228, 215, 209, 203)}},
+    "Tokyo Night": {"BG": 234, "BORDER": 60, "TITLE": 189, "HOTKEY": 204, "MAIN": 189, "DIM": 103, "FAINT": 236,
+                    "CYAN": 111, "GREEN": 150, "AMBER": 179, "RED": 204, "SELECT_BG": 237,
+                    "gradients": {"cpu": (61, 62, 68, 74, 111, 147, 183, 218, 211, 204),
+                                  "gpu": (97, 134, 141, 176, 183), "mem": (66, 72, 108, 150, 186, 179),
+                                  "down": (24, 31, 74, 117, 153), "up": (96, 133, 169, 205, 211),
+                                  "tok": (137, 173, 179, 215, 222), "temp": (72, 108, 150, 179, 209, 204)}},
+    "Monochrome": {"BORDER": 241, "TITLE": 255, "HOTKEY": 255, "MAIN": 252, "DIM": 245, "FAINT": 238,
+                   "CYAN": 250, "GREEN": 252, "AMBER": 254, "RED": 255, "SELECT_BG": 238,
+                   "gradients": {k: (240, 242, 244, 246, 248, 250, 252, 254) for k in _BASE_GRADIENTS}},
 }
+
+
+def apply_theme(name: str) -> None:
+    """Swap the semantic roles and graph ramps in place; drawing code reads them at call time."""
+    theme = THEMES.get(name, THEMES["Default"])
+    g = globals()
+    for role in ROLES:
+        g[role] = theme.get(role, _BASE_ROLES[role])
+    GRADIENTS.clear()
+    GRADIENTS.update(_BASE_GRADIENTS)
+    for key, ramp in theme.get("gradients", {}).items():
+        GRADIENTS[key] = ramp
+    for key in ("gpu", "swap", "disk"):  # metrics a theme may leave to a related ramp
+        if key not in theme.get("gradients", {}) and theme.get("gradients"):
+            GRADIENTS[key] = theme["gradients"].get({"gpu": "up", "swap": "temp", "disk": "mem"}[key], GRADIENTS[key])
+    BASIC.clear()
+    BASIC.update({g["BORDER"]: 7, g["TITLE"]: 7, g["HOTKEY"]: 1, g["MAIN"]: 7, g["DIM"]: 7, g["FAINT"]: 0,
+                  g["CYAN"]: 6, g["GREEN"]: 2, g["AMBER"]: 3, g["RED"]: 1})
 
 
 def grad(name: str, frac: float) -> int:
@@ -117,10 +162,13 @@ class Canvas:
         self.ch = [[" "] * w for _ in range(h)]
         self.st = [[(MAIN, False, -1)] * w for _ in range(h)]
 
-    def put(self, y: int, x: int, s: str, fg: int = MAIN, bold: bool = False, maxw: int | None = None, bg: int = -1) -> int:
+    def put(self, y: int, x: int, s: str, fg: int | None = None, bold: bool = False, maxw: int | None = None,
+            bg: int = -1) -> int:
         """Write text clipped to the canvas (and `maxw` cells). Returns cells written."""
         if not 0 <= y < self.h or x >= self.w:
             return 0
+        if fg is None:
+            fg = MAIN
         end = self.w if maxw is None else min(self.w, x + max(0, maxw))
         col = x
         row_c, row_s = self.ch[y], self.st[y]
@@ -174,10 +222,12 @@ ASCII_MAP = {
 
 
 def box(cv: Canvas, y: int, x: int, w: int, h: int, title: str = "", key: str = "", right: str = "",
-        color: int = BORDER, title_color: int = TITLE) -> None:
+        color: int | None = None, title_color: int | None = None) -> None:
     """Keep the title and optional status separated by a visible rule."""
     if w < 2 or h < 2:
         return
+    color = BORDER if color is None else color
+    title_color = TITLE if title_color is None else title_color
     cv.put(y, x, "┌" + "─" * (w - 2) + "┐", color)
     for r in range(1, h - 1):
         cv.put(y + r, x, "│", color)
@@ -192,7 +242,7 @@ def box(cv: Canvas, y: int, x: int, w: int, h: int, title: str = "", key: str = 
         tag(cv, y, x + w - 4 - cells(right), right)
 
 
-def tag(cv: Canvas, y: int, x: int, text: str, fg: int = MAIN, bold: bool = False) -> int:
+def tag(cv: Canvas, y: int, x: int, text: str, fg: int | None = None, bold: bool = False) -> int:
     return cv.put(y, x, f" {text} ", fg, bold)
 
 
@@ -266,9 +316,12 @@ def graph(cv: Canvas, y: int, x: int, w: int, h: int, values, top: float, gradie
             nb = b - row * 4 if b >= 0 else 0
             if na <= 0 and nb <= 0:
                 break
-            if cv.unicode:
+            if cv.unicode and GRAPH_SYMBOL == "braille":
                 bits = (_dots(na, DOWN_L) | _dots(nb, DOWN_R)) if mirror else (_dots(na, UP_L) | _dots(nb, UP_R))
                 ch = chr(0x2800 + bits)
+            elif cv.unicode and GRAPH_SYMBOL == "block":  # one solid column per cell, half-cell steps
+                n = max(na, nb)
+                ch = "█" if n >= 3 else ("▀" if mirror else "▄")
             else:
                 ch = ASCII_LEVELS[min(3, max(na, nb, 0))] if max(na, nb) < 4 else "#"
             yy = y + row if mirror else y + h - 1 - row

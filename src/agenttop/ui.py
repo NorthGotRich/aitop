@@ -10,6 +10,8 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 
+from . import config
+from . import layout as L
 from . import render as R
 from .agents import AgentDetector
 from .cloud import CloudMonitor
@@ -20,25 +22,48 @@ from .system import History, SystemSampler, SystemSnapshot, cpu_brand, sort_proc
 from .usage import BUCKETS, UsageService, UsageSnapshot
 
 VIEWS = {"1": "overview", "2": "processes", "3": "agents", "4": "usage", "5": "fans"}
-LAYOUTS = ("balanced", "processes", "agents", "stacked", "lists", "telemetry", "studio")
-MENU = {
-    "Display": ("Refresh", "Theme", "Symbols", "CPU scale"),
-    "Layout": ("Preset", "Left width", "CPU height", "Reset layout"),
-    "Agents": ("First section", "Session order", "Process sort"),
-}
+LAYOUTS = tuple(L.PRESETS)
 MENU_ACTIONS = (("Options", "o"), ("Fans & thermals", "5"), ("Help", "?"), ("Quit", "q"))
+LOGO = ("▄▀█ █▀▀ █▀▀ █▄ █ ▀█▀ ▀█▀ █▀█ █▀█",
+        "█▀█ █▄█ ██▄ █ ▀█  █   █  █▄█ █▀▀")
+# Options dialog: category -> [(key, label)]. Values and changes go through option_value / change.
+OPTIONS = {
+    "general": [("theme", "Color theme"), ("theme_bg", "Theme background"), ("graph_symbol", "Graph symbol"),
+                ("interval_ms", "Update ms"), ("ascii", "Force ASCII")],
+    "cpu": [("auto_scale", "CPU graph scale"), ("height_delta", "CPU panel height")],
+    "layout": [("layout", "Preset"), ("split", "Left width"),
+               *[(f"show:{b}", f"Show {L.BOX_NAMES[b].lower()}") for b in L.BOXES], ("reset", "Reset layout")],
+    "agents": [("metered_first", "First section"), ("session_order", "Session order"), ("sort", "Process sort")],
+}
+SYMBOLS = ("braille", "block", "tty")
 OPTION_HELP = {
-    "Refresh": "System and process sampling interval. Type 100 to 10000 milliseconds, then Enter. Lower values update faster and use more CPU. Sensors and journals run independently.",
-    "Theme": "Preview chart colors, borders and the selection highlight. Requires a 256-color terminal without NO_COLOR.",
-    "Symbols": "Unicode uses two samples per cell and four vertical dots. Choose ASCII if your font cannot display these symbols.",
-    "CPU scale": "Fixed shows 0–100%. Auto zooms CPU and GPU separately to fit recent peaks. Their limits appear beside each plot.",
-    "Preset": "Balanced shows all panels. Processes and Agents expand one list. Stacked uses full-width tables. Lists hides burn. Telemetry hides tables. Studio puts charts beside tables.",
-    "Left width": "Change the left column in split layouts. Minimum widths protect the table columns on small terminals.",
-    "CPU height": "Add or remove rows in the overview CPU and GPU charts. Available space limits the final height.",
-    "Reset layout": "Restore the balanced preset, equal column widths and automatic chart height.",
-    "First section": "Put local processes or metered sessions first. Session costs are never assigned to a process by name.",
-    "Session order": "Order recent sessions by last activity, five-minute token pace or known spend in the trailing hour.",
-    "Process sort": "Rank processes by CPU or resident memory. A process using multiple cores can exceed 100% CPU.",
+    "theme": "Color theme for borders, text, highlights and every graph gradient. Needs a 256-color terminal; "
+             "NO_COLOR keeps output monochrome.",
+    "theme_bg": "Paint the theme's own background color. Set to False to keep your terminal background "
+                "(and transparency).",
+    "graph_symbol": "braille: 2x4 dots per cell, the most detail. block: solid half-block bars. "
+                    "tty: plain ASCII levels for fonts without these symbols.",
+    "interval_ms": "System and process sampling interval, 100 to 10000 ms. Type digits then Enter, or use "
+                   "the arrows. Lower values update faster and cost more CPU. Sensors (2 s), journals and "
+                   "cloud polling run independently.",
+    "ascii": "Replace all box drawing, meters and graphs with ASCII. Use when the terminal font cannot show "
+             "Unicode symbols.",
+    "auto_scale": "Fixed draws CPU and GPU on 0-100%. Auto zooms each to its recent peak (10/25/50/75/100%); "
+                  "the scale is printed beside the plot.",
+    "height_delta": "Rows added to or removed from the CPU panel. The final height is limited by the space "
+                    "the other panels need.",
+    "layout": "balanced: everything. processes / agents: one list gets the full right column. stacked: "
+              "full-width rows. lists: tables only. telemetry: charts only. studio: charts left, tables right.",
+    "split": "Width of the left column in side-by-side layouts. Panels keep a minimum width and reflow if "
+             "they cannot fit.",
+    "show": "Show or hide this panel. Hidden panels give their space to the rest of the layout; panels that "
+            "cannot fit are hidden automatically.",
+    "reset": "Restore the balanced preset, every panel, equal columns and automatic CPU height.",
+    "metered_first": "Order of the Agents panel: local processes first, or metered sessions (token pace and "
+                     "spend) first.",
+    "session_order": "Sort metered sessions by most recent activity, five-minute token pace, or known spend in "
+                     "the trailing hour.",
+    "sort": "Rank processes by CPU or by resident memory. A process using several cores can exceed 100% CPU.",
 }
 BUCKET_COLOR = {"claude": 209, "codex": 75, "cursor": 141}
 SENSOR_SEC = 2.0
@@ -124,6 +149,11 @@ class State:
     auto_scale: bool = False
     hits: list = field(default_factory=list)
     fan_index: int = 0
+    theme_bg: bool = False
+    graph_symbol: str = "braille"
+    hidden: set = field(default_factory=set)  # panels switched off in Options › layout
+    opt_cat: str = "general"
+    opt_off: int = 0
 
 
 class Monitor:
@@ -278,14 +308,22 @@ class Painter:
                     row[i] = (R.BORDER, False, -1)
             if st.help:
                 self.help_overlay()
-            elif st.menu == "Main":
+            elif st.menu == "main":
                 self.main_menu()
             else:
                 self.settings()
 
-    def button(self, y, x, label, action, color=R.CYAN, selected=False):
+    def logo(self, y: int) -> None:
+        cv = self.cv
+        x = (cv.w - cells(LOGO[0])) // 2
+        for r, line in enumerate(LOGO):
+            for i, ch in enumerate(line):
+                if ch != " ":
+                    cv.put(y + r, x + i, ch, R.grad("temp", 0.55 + 0.45 * i / len(line)), True)
+
+    def button(self, y, x, label, action, color=None, selected=False):
         bg = R.SELECT_BG if selected else -1
-        width = self.cv.put(y, x, label, color, True, bg=bg)
+        width = self.cv.put(y, x, label, R.CYAN if color is None else color, True, bg=bg)
         self.s.hits.append((y, x, x + width, action))
         return x + width
 
@@ -312,67 +350,110 @@ class Painter:
             cv.put(0, right - 23, "agenttop", R.CYAN, True)
 
     def main_menu(self):
-        cv = self.cv
-        w, h = 34, min(14, cv.h)
-        x, y = (cv.w - w) // 2, (cv.h - h) // 2
-        for row in range(y, y + h):
-            cv.put(row, x, " " * w)
-        box(cv, y, x, w, h, "agenttop", right="Esc back", color=R.CYAN)
+        """btop-style: gradient logo, then large centered choices."""
+        cv, st = self.cv, self.s
+        items = len(MENU_ACTIONS)
+        block = 3 + items * 2 + 2
+        y = max(0, (cv.h - block) // 2)
+        cw = cells(LOGO[0]) + 8
+        for row in range(max(0, y - 1), min(cv.h - 1, y + block + 1)):  # solid backdrop under the menu
+            cv.put(row, (cv.w - cw) // 2, " " * cw)
+        self.logo(y)
+        w = 30
+        x = (cv.w - w) // 2
         for i, (name, key) in enumerate(MENU_ACTIONS):
-            selected = i == self.s.menu_row
-            row = y + 2 + i * (2 if h >= 12 else 1)
-            self.button(row, x + 2, f"  {key}    {name:<22}", ("action", key),
-                        R.TITLE if selected else R.MAIN, selected)
-        cv.put(y + h - 2, x + 3, "↑↓ select    Enter open", R.DIM)
+            row = y + 4 + i * 2
+            selected = i == st.menu_row
+            label = f"{name}".center(w - 6)
+            if selected:
+                cv.put(row, x, " " * w, R.TITLE, bg=R.SELECT_BG)
+                cv.put(row, x + 1, "▶", R.HOTKEY, True, bg=R.SELECT_BG)
+            self.button(row, x + 3, label, ("action", key), R.TITLE if selected else R.DIM, selected)
+            cv.put(row, x + w - 3, key, R.HOTKEY if selected else R.FAINT, True, bg=R.SELECT_BG if selected else -1)
+        cv.put(y + 4 + items * 2, (cv.w - 26) // 2, "↑↓ select · Enter · Esc back", R.DIM)
 
     def settings(self) -> None:
+        """btop-style options: category tabs, two-line entries (name / ← value →), help pane."""
         cv, st = self.cv, self.s
-        w, h = min(86, cv.w - 2), min(19, cv.h)
-        x, y = (cv.w - w) // 2, (cv.h - h) // 2
+        w = min(92, cv.w - 2)
+        h = min(cv.h - 7, 30) if cv.h >= 24 else cv.h - 2
+        x = (cv.w - w) // 2
+        y = max(0, (cv.h - h) // 2 + (1 if cv.h - h >= 6 else 0))
+        if y >= 3:
+            self.logo(y - 3)
         for row in range(y, y + h):
             cv.put(row, x, " " * w)
-        box(cv, y, x, w, h, "agenttop / Options", color=R.CYAN)
-        self.button(y, x + w - 10, " Esc × ", "m", R.HOTKEY)
+        box(cv, y, x, w, h, "Options", color=R.CYAN)
+        self.button(y, x + w - 10, " Esc × ", "esc", R.HOTKEY)
         col = x + 2
-        for tab in MENU:
-            active = tab == st.menu
-            col = self.button(y + 1, col, f" {tab} ", ("tab", tab), R.CYAN if active else R.DIM, active)
+        for n, cat in enumerate(OPTIONS, 1):
+            active = cat == st.opt_cat
+            label = f"[{n}{cat}]" if active else f" {n}{cat} "
+            col = self.button(y + 1, col, label, ("tab", cat), R.TITLE if active else R.DIM, active) + 2
         cv.put(y + 2, x + 1, "─" * (w - 2), R.BORDER)
-        values = {
-            "CPU scale": "Auto" if st.auto_scale else "Fixed",
-            "Refresh": f"{st.interval_entry + '_' if st.interval_entry else st.interval_ms} ms",
-            "Theme": st.theme, "Symbols": "ASCII" if st.ascii or not cv.unicode else "Unicode",
-            "Preset": st.layout,
-            "Left width": f"{st.split}%", "CPU height": f"{st.height_delta:+d} rows", "Reset layout": "Enter",
-            "First section": "Metered" if st.metered_first else "Local",
-            "Session order": st.session_order, "Process sort": st.sort.upper(),
-        }
-        split = 34 if w >= 66 else w - 2
-        stride = 2 if h >= 15 else 1
-        for i, name in enumerate(MENU[st.menu]):
-            row = y + 3 + i * stride
+        items = OPTIONS[st.opt_cat]
+        st.menu_row = max(0, min(st.menu_row, len(items) - 1))
+        lw = 32 if w >= 70 else w - 2
+        visible = max(1, (h - 5) // 2)
+        if st.menu_row < st.opt_off:
+            st.opt_off = st.menu_row
+        elif st.menu_row >= st.opt_off + visible:
+            st.opt_off = st.menu_row - visible + 1
+        st.opt_off = max(0, min(st.opt_off, max(0, len(items) - visible)))
+        for i, (key, label) in enumerate(items[st.opt_off: st.opt_off + visible], st.opt_off):
+            row = y + 3 + (i - st.opt_off) * 2
             selected = i == st.menu_row
-            color = R.TITLE if selected else R.DIM
-            self.button(row, x + 1, " < ", ("change", i, -1), color, selected)
-            self.button(row, x + split - 2, " > ", ("change", i, 1), color, selected)
-            self.button(row, x + 4, f"{name:<14}{values[name]:>{split - 20}}", ("row", i), color, selected)
-        name = MENU[st.menu][st.menu_row]
-        if w >= 66:
-            for row in range(y + 3, y + h - 2):
-                cv.put(row, x + split + 1, "│", R.BORDER)
-            col = x + split + 3
-            cv.put(y + 3, col, name, R.CYAN, True)
-            for i, line in enumerate(textwrap.wrap(OPTION_HELP[name], w - split - 5)[:h - 8]):
-                cv.put(y + 5 + i, col, line, R.MAIN)
-            if h >= 16 and name == "Theme":
-                meter(cv, y + h - 5, col, w - split - 6, 1, "cpu")
-            if h >= 17 and name == "Refresh":
-                rate = 1000 / st.interval_ms
-                cv.put(y + h - 5, col, f"Target: {rate:.2f} samples/sec", R.GREEN)
-                cv.put(y + h - 4, col, "100 ms                  10 s", R.DIM)
-        elif h >= 13:
-            cv.put(y + h - 4, x + 2, clip(OPTION_HELP[name], w - 4), R.DIM)
-        cv.put(y + h - 2, x + 2, "Tab page  ↑↓ row  < > change", R.TITLE)
+            value = self.option_value(key)
+            bg = R.SELECT_BG if selected else -1
+            if selected:
+                cv.put(row, x + 1, " " * lw, R.TITLE, bg=bg)
+                cv.put(row + 1, x + 1, " " * lw, R.TITLE, bg=bg)
+            self.button(row, x + 1 + (lw - cells(label)) // 2, label, ("row", i), R.TITLE if selected else R.MAIN, selected)
+            vx = x + 1 + (lw - cells(value)) // 2
+            cv.put(row + 1, vx, value, R.CYAN if selected else R.DIM, selected, bg=bg)
+            self.s.hits.append((row + 1, vx, vx + cells(value), ("row", i)))
+            if selected:
+                self.button(row + 1, x + 2, " ← ", ("change", i, -1), R.HOTKEY, True)
+                self.button(row + 1, x + lw - 3, " → ", ("change", i, 1), R.HOTKEY, True)
+        if st.opt_off:
+            cv.put(y + 3, x + lw - 1, "↑", R.DIM)
+        if st.opt_off + visible < len(items):
+            cv.put(y + h - 3, x + lw - 1, "↓", R.DIM)
+        key = items[st.menu_row][0]
+        if lw < w - 2:
+            for row in range(y + 3, y + h - 1):
+                cv.put(row, x + lw + 1, "│", R.BORDER)
+            px, pw = x + lw + 3, w - lw - 5
+            cv.put(y + 3, px, items[st.menu_row][1], R.CYAN, True)
+            for i, line in enumerate(textwrap.wrap(OPTION_HELP[key.split(":")[0]], pw)[: h - 9]):
+                cv.put(y + 5 + i, px, line, R.MAIN)
+            if key == "theme":  # live preview of the theme's ramps
+                for i, g in enumerate(("cpu", "mem", "down", "tok", "temp")):
+                    meter(cv, y + h - 8 + i, px, pw, 1, g)
+            elif key == "interval_ms":
+                cv.put(y + h - 4, px, f"≈ {1000 / st.interval_ms:.1f} samples per second", R.GREEN)
+        tag(cv, y + h - 1, x + 2, "Tab/1-4 category  ↑↓ select  ←→ change  Esc close", fg=R.DIM)
+
+    def option_value(self, key: str) -> str:
+        st = self.s
+        if key.startswith("show:"):
+            return "False" if key[5:] in st.hidden else "True"
+        if key == "interval_ms":
+            return f"{st.interval_entry}_" if st.interval_entry else str(st.interval_ms)
+        if key == "auto_scale":
+            return "Auto" if st.auto_scale else "Fixed"
+        if key == "height_delta":
+            return f"{st.height_delta:+d} rows"
+        if key == "split":
+            return f"{st.split}%"
+        if key == "metered_first":
+            return "Metered sessions" if st.metered_first else "Local processes"
+        if key == "sort":
+            return "CPU" if st.sort == "cpu" else "Memory"
+        if key == "reset":
+            return "Enter"
+        value = getattr(st, key)
+        return str(value)
 
     def commands(self) -> None:
         cv, st = self.cv, self.s
@@ -385,7 +466,7 @@ class Painter:
         overview = st.view == "overview" and st.focus != "summary"
         label = st.layout if overview else st.view
         x = cv.put(y, 0, f" {label} ", R.CYAN, True, bg=R.SELECT_BG)
-        keys = [("m", "menu")]
+        keys = [("m", "menu"), ("o", "options")]
         if overview:
             keys.append(("l", "preset"))
             if st.layout not in ("stacked", "telemetry"):
@@ -414,78 +495,29 @@ class Painter:
         cv.put(y, end, " ? help  q quit ", R.TITLE, True, bg=R.SELECT_BG)
 
     def overview(self) -> None:
+        """Panels come from the declarative preset (layout.py); hidden or cramped panels reflow."""
         w, h, st = self.cv.w, self.height, self.s
         full = w >= 104 and h >= 28
-        top = min(24, max(8, h // 3)) if full else 7
-        reserve = 17 if full else 13
-        if st.layout == "lists":
-            top, reserve = 7, 7
-        elif st.layout == "stacked":
-            reserve = 16
-        elif st.layout == "telemetry":
-            top, reserve = max(7, h // 3), 14
-        top = max(6, min(h - reserve, top + st.height_delta))
-        self.cpu_box(1, 0, w, top, compact=not full or st.layout in ("lists", "stacked"))
-        rest = h - top
-        top += 1
-        left = max(38, min(w - 38, w * st.split // 100))
-        if st.layout == "studio":
-            # System instruments on the left, long-running tables on the right.
-            if w >= 100:
-                left = max(56, left)
-                mid = rest * 3 // 5
-                self.mem_box(top, 0, left // 2, mid)
-                self.net_box(top, left // 2, left - left // 2, mid)
-            else:
-                mid = rest // 2
-                self.net_box(top, 0, left, mid)
-            self.burn_box(top + mid, 0, left, rest - mid)
-            ph = rest * 2 // 5
-            self.procs_box(top, left, w - left, ph)
-            self.agents_column(top + ph, left, w - left, rest - ph)
-        elif st.layout == "lists":
-            self.procs_box(top, 0, left, rest)
-            self.agents_column(top, left, w - left, rest)
-        elif st.layout == "stacked":
-            burn = min(12, max(6, rest // 4))
-            self.burn_box(top, 0, w, burn, compact=burn < 8)
-            ph = (rest - burn) // 2
-            self.procs_box(top + burn, 0, w, ph)
-            self.agents_column(top + burn + ph, 0, w, rest - burn - ph)
-        elif st.layout == "telemetry":
-            mid = rest // 2
-            self.mem_box(top, 0, w // 2, mid)
-            self.net_box(top, w // 2, w - w // 2, mid)
-            fw = max(36, w * 2 // 5)
-            self.burn_box(top + mid, 0, w - fw, rest - mid)
-            self.fans_box(top + mid, w - fw, fw, rest - mid)
-        elif st.layout == "balanced":
-            mid = min(rest - 7, max(8, min(18, h // 4))) if full else 6
-            if full:
-                mw = max(29, w // 4)
-                nw = max(27, w // 4)
-                self.mem_box(top, 0, mw, mid)
-                self.net_box(top, mw, nw, mid)
-                self.burn_box(top, mw + nw, w - mw - nw, mid)
-            else:
-                self.burn_box(top, 0, w, mid, compact=True)
-            self.procs_box(top + mid, 0, left, rest - mid)
-            self.agents_column(top + mid, left, w - left, rest - mid)
-        else:
-            # Give the primary list the entire right column.
-            primary, secondary = ((self.procs_box, self.agents_column) if st.layout == "processes"
-                                  else (self.agents_column, self.procs_box))
-            if full:
-                left = max(56, left)
-            primary(top, left, w - left, rest)
-            if full:
-                mid = max(7, min(14, rest // 3))
-                self.mem_box(top, 0, left // 2, mid)
-                self.net_box(top, left // 2, left - left // 2, mid)
-                top, rest = top + mid, rest - mid
-            burn = min(14, max(6, rest // 2))
-            self.burn_box(top, 0, left, burn, compact=burn < 8)
-            secondary(top + burn, 0, left, rest - burn)
+        cpu_h = (min(24, max(8, h // 3)) if full else 7) if st.layout != "lists" else 7
+        cpu_h = max(6, cpu_h + st.height_delta)
+        draw = {
+            "cpu": lambda bx, by, bw, bh: self.cpu_box(by, bx, bw, bh, compact=bh <= 8 or bw < 104),
+            "mem": lambda bx, by, bw, bh: self.mem_box(by, bx, bw, bh),
+            "net": lambda bx, by, bw, bh: self.net_box(by, bx, bw, bh),
+            "burn": lambda bx, by, bw, bh: self.burn_box(by, bx, bw, bh, compact=bh < 8),
+            "proc": lambda bx, by, bw, bh: self.procs_box(by, bx, bw, bh),
+            "agents": lambda bx, by, bw, bh: self.agents_box(by, bx, bw, bh),
+            "fans": lambda bx, by, bw, bh: self.fans_box(by, bx, bw, bh),
+        }
+        placed = L.plan(st.layout, w, h, st.hidden, st.split, cpu_h)
+        shown = {b for b, *_ in placed}
+        lists = [b for b in ("proc", "agents") if b in shown]
+        if lists and st.focus not in lists:
+            st.focus = lists[0]
+        for box_name, bx, by, bw, bh in placed:
+            draw[box_name](bx, by + 1, bw, bh)
+        if not placed:
+            self.cv.put(h // 2, 2, "All panels are hidden · o → layout to show them", R.AMBER)
 
     def view_procs(self) -> None:
         w, h = self.cv.w, self.height
@@ -721,7 +753,7 @@ class Painter:
             graph(cv, row, gx + gutter, plot, height, samples, scale, name, mirror=mirror)
             if not mirror:
                 # System (kernel) time as a deeper band under the total, like btop's stacked shading.
-                R.recolor(cv, row, gx + gutter, plot, height, hist["cpu_sys"][start:], scale, 25)
+                R.recolor(cv, row, gx + gutter, plot, height, hist["cpu_sys"][start:], scale, R.grad("cpu", 0.0))
             if gutter:
                 marks = (1, 0.75, 0.5, 0.25) if height >= 8 else (1, 0.5) if height >= 5 else (1,)
                 for frac in marks:
@@ -990,17 +1022,6 @@ class Painter:
             if samples:
                 R.time_axis(cv, y + h - 1, ix + 6, iw - 6, min(len(times), (iw - 6) * 2), times)
 
-    def agents_column(self, y: int, x: int, w: int, h: int) -> None:
-        """Agents with the fan panel underneath when there is room for both."""
-        fans = self.sens.fans if self.sens else None
-        n = len(fans.rpms) if fans and fans.status == "ok" else 0
-        if h >= 11:
-            fh = max(5, min(h // 2, 4 + n * 5)) if n else 4
-            self.agents_box(y, x, w, h - fh)
-            self.fans_box(y + h - fh, x, w, fh)
-        else:
-            self.agents_box(y, x, w, h)
-
     # ---------------------------------------------------------------- mem / net
     def mem_box(self, y: int, x: int, w: int, h: int) -> None:
         cv, snap = self.cv, self.sys
@@ -1012,7 +1033,7 @@ class Painter:
         tot = snap.mem_total
         lines = []
 
-        def kv(label, value, color=R.MAIN):
+        def kv(label, value, color=None):
             def d(yy):
                 cv.put(yy, ix, label, R.DIM)
                 text = clip(value, iw - len(label) - 1)
@@ -1682,28 +1703,35 @@ def _cycle(items, current, step):
     return items[(items.index(current) + step) % len(items)]
 
 
-def _change(st: State, name: str, step: int) -> None:
-    if name == "Refresh":
+def _change(st: State, key: str, step: int) -> None:
+    """Apply one option change (from the Options dialog, a hotkey or a click)."""
+    if key == "interval_ms":
         st.interval_ms = max(100, min(10000, st.interval_ms + step * 100))
-    elif name == "CPU scale":
+    elif key == "auto_scale":
         st.auto_scale = not st.auto_scale
-    elif name == "Theme":
+    elif key == "theme":
         st.theme = _cycle(tuple(R.THEMES), st.theme, step)
-    elif name == "Symbols":
+    elif key == "theme_bg":
+        st.theme_bg = not st.theme_bg
+    elif key == "graph_symbol":
+        st.graph_symbol = _cycle(SYMBOLS, st.graph_symbol, step)
+    elif key == "ascii":
         st.ascii = not st.ascii
-    elif name in ("Preset", "Reset layout"):
-        if name == "Reset layout":
-            st.layout, st.split, st.height_delta = "balanced", 50, 0
+    elif key.startswith("show:"):
+        st.hidden ^= {key[5:]}
+    elif key in ("layout", "reset"):
+        if key == "reset":
+            st.layout, st.split, st.height_delta, st.hidden = "balanced", 50, 0, set()
         else:
             st.layout = _cycle(LAYOUTS, st.layout, step)
         if st.view == "overview":
             st.focus = "agents" if st.layout == "agents" else "procs"
-    elif name == "Left width":
-        st.split = max(35, min(65, st.split + 5 * step))
-    elif name == "CPU height":
+    elif key == "split":
+        st.split = max(30, min(70, st.split + 5 * step))
+    elif key == "height_delta":
         st.height_delta = max(-12, min(12, st.height_delta + step))
-    elif name in ("First section", "Session order"):
-        if name == "First section":
+    elif key in ("metered_first", "session_order"):
+        if key == "metered_first":
             st.metered_first = not st.metered_first
         else:
             st.session_order = _cycle(("Recent", "Pace", "Spend"), st.session_order, step)
@@ -1712,14 +1740,14 @@ def _change(st: State, name: str, step: int) -> None:
         st.offset["agents_lines"] = 0
         if st.view in ("overview", "agents"):
             st.focus = "agents"
-    elif name == "Process sort":
+    elif key == "sort":
         st.sort = "rss" if st.sort == "cpu" else "cpu"
 
 
 def _menu_key(st: State, key) -> None:
-    items = MENU[st.menu]
-    name = items[st.menu_row]
-    if name == "Refresh":
+    items = OPTIONS[st.opt_cat]
+    name = items[st.menu_row][0]
+    if name == "interval_ms":
         if isinstance(key, str) and key in "0123456789":
             st.interval_entry = (st.interval_entry + key)[:5]
             return
@@ -1731,14 +1759,19 @@ def _menu_key(st: State, key) -> None:
             st.interval_entry = ""
             return
     st.interval_entry = ""
-    if key in (27, "m", "q"):
+    cats = tuple(OPTIONS)
+    if key in (27, "o", "q"):
         st.menu = ""
+    elif key == "m":
+        st.menu, st.menu_row = "main", 0
     elif key in (9, curses.KEY_BTAB):
-        st.menu = _cycle(tuple(MENU), st.menu, 1 if key == 9 else -1)
-        st.menu_row = 0
+        st.opt_cat = _cycle(cats, st.opt_cat, 1 if key == 9 else -1)
+        st.menu_row = st.opt_off = 0
+    elif isinstance(key, str) and key.isdigit() and 1 <= int(key) <= len(cats):
+        st.opt_cat, st.menu_row, st.opt_off = cats[int(key) - 1], 0, 0
     elif key in (curses.KEY_UP, "k", curses.KEY_DOWN, "j"):
         st.menu_row = (st.menu_row + (-1 if key in (curses.KEY_UP, "k") else 1)) % len(items)
-    elif key in (curses.KEY_LEFT, "<", "h", curses.KEY_RIGHT, ">", "l", 10, 13, curses.KEY_ENTER):
+    elif key in (curses.KEY_LEFT, "<", "h", curses.KEY_RIGHT, ">", "l", 10, 13, curses.KEY_ENTER, " "):
         _change(st, name, -1 if key in (curses.KEY_LEFT, "<", "h") else 1)
 
 
@@ -1750,6 +1783,9 @@ def _click(st: State, x: int, y: int) -> bool:
         if row != y or not left <= x < right:
             continue
         st.interval_entry = ""
+        if action == "esc":
+            st.menu = ""
+            return True
         if isinstance(action, str):
             st.editing = False
             return handle_key(st, action)
@@ -1758,20 +1794,20 @@ def _click(st: State, x: int, y: int) -> bool:
             st.menu = ""
             return handle_key(st, value)
         if kind == "tab":
-            st.menu, st.menu_row = value, 0
+            st.opt_cat, st.menu_row, st.opt_off = value, 0, 0
         elif kind == "fan":
             st.fan_index = value
         else:
             st.menu_row = value
             if kind == "change":
-                _change(st, MENU[st.menu][value], args[0])
+                _change(st, OPTIONS[st.opt_cat][value][0], args[0])
         return True
     return True
 
 
 def handle_key(state: State, key: int | str) -> bool:
     """Apply one keypress. Returns False to quit."""
-    if state.menu == "Main":
+    if state.menu == "main":
         if key in (curses.KEY_DOWN, "j", 9, curses.KEY_UP, "k"):
             step = -1 if key in (curses.KEY_UP, "k") else 1
             state.menu_row = (state.menu_row + step) % len(MENU_ACTIONS)
@@ -1817,23 +1853,25 @@ def handle_key(state: State, key: int | str) -> bool:
     if ch == "?":
         state.help = True
     elif ch in ("m", "o"):
-        state.menu, state.menu_row = ("Main" if ch == "m" else "Display"), 0
+        state.menu, state.menu_row = ("main" if ch == "m" else "options"), 0
+        if ch == "o" and state.interval_entry == "":
+            state.opt_off = 0
     elif ch in ("<", ">", "-", "+", "="):
-        _change(state, "Refresh", -1 if ch in ("<", "-") else 1)
+        _change(state, "interval_ms", -1 if ch in ("<", "-") else 1)
     elif ch == "p" and state.view in ("overview", "agents"):
-        _change(state, "First section", 1)
+        _change(state, "metered_first", 1)
     elif ch == "a":
-        _change(state, "Symbols", 1)
+        _change(state, "ascii", 1)
     elif state.view == "overview" and ch == "l":
-        _change(state, "Preset", 1)
+        _change(state, "layout", 1)
     elif state.view == "overview" and ch in ("[", "]"):
-        _change(state, "Left width", 1 if ch == "]" else -1)
+        _change(state, "split", 1 if ch == "]" else -1)
     elif state.view == "overview" and ch in ("{", "}"):
-        _change(state, "CPU height", -1 if ch == "{" else 1)
+        _change(state, "height_delta", -1 if ch == "{" else 1)
     elif state.view == "overview" and ch == "0":
-        _change(state, "Reset layout", 1)
+        _change(state, "reset", 1)
     elif ch == "s":
-        _change(state, "Process sort", 1)
+        _change(state, "sort", 1)
     elif ch == "/" and state.view != "fans":
         state.editing = True
     elif key == 27:
@@ -1860,7 +1898,7 @@ class Screen:
     def __init__(self, stdscr):
         self.scr = stdscr
         self.pairs: dict[tuple[int, int], int] = {}
-        self.palette = R.THEMES["Default"]
+        self.theme_bg = False
         self.color = curses.has_colors() and not os.environ.get("NO_COLOR")
         if self.color:
             curses.start_color()
@@ -1876,7 +1914,8 @@ class Screen:
         if not self.color:
             return a | (curses.A_REVERSE if bg != -1 else 0)
         if self.full:
-            fg, bg = self.palette.get(fg, fg), self.palette.get(bg, bg)
+            if bg == -1 and self.theme_bg:
+                bg = R.BG
         else:
             fg = R.basic_color(fg)
             bg = -1 if bg == -1 else 0
@@ -1919,6 +1958,15 @@ def run(stdscr, mon: Monitor) -> None:
     scr = Screen(stdscr)
     uni = unicode_ok()
     state = State()
+    config.load(state)
+    if state.theme not in R.THEMES:
+        state.theme = "Default"
+    if state.layout not in LAYOUTS:
+        state.layout = "balanced"
+    if state.graph_symbol not in SYMBOLS:
+        state.graph_symbol = "braille"
+    state.interval_ms = max(100, min(10000, state.interval_ms))
+    saved = config.snapshot(state)
     next_tick = time.monotonic()
     while True:
         now = time.monotonic()
@@ -1929,10 +1977,16 @@ def run(stdscr, mon: Monitor) -> None:
             if next_tick <= now:  # skip missed ticks instead of bursting
                 next_tick = now + interval
         h, w = stdscr.getmaxyx()
+        R.apply_theme(state.theme)
+        R.GRAPH_SYMBOL = state.graph_symbol
+        scr.theme_bg = state.theme_bg and R.BG != -1
         cv = Canvas(w, h, uni and not state.ascii)
         Painter(mon, state, cv).draw()
-        scr.palette = R.THEMES[state.theme]
         scr.blit(cv)
+        current = config.snapshot(state)
+        if current != saved:  # persist settings as soon as they change
+            config.save(state)
+            saved = current
         wait = next_tick - time.monotonic()
         if state.view == "fans":
             wait = min(wait, SENSOR_SEC)
