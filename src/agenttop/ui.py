@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import curses
+import math
 import os
 import pwd
 import threading
@@ -43,10 +44,8 @@ OPTIONS = {
 }
 SYMBOLS = ("braille", "block", "tty")
 OPTION_HELP = {
-    "theme": "Color theme for borders, text, highlights, background and every graph gradient. 16 themes: "
-             "Default, Nord, Gruvbox, Dracula, Tokyo Night, Catppuccin Mocha, One Dark, Solarized Dark, Everforest, "
-             "Rosé Pine, Kanagawa, Matrix, Monochrome, and light Solarized Light, Catppuccin Latte, GitHub Light "
-             "(light themes always paint their background). Needs a 256-color terminal.",
+    "theme": f"Use ← → to preview {len(R.THEMES)} themes. Try GitHub Dark, Graphite, Slate, Monochrome or Paper. "
+             "Light themes always paint their background. Use a 256-color terminal for full color.",
     "theme_bg": "Paint the theme's own background color. Set to False to keep your terminal background "
                 "(and transparency).",
     "graph_symbol": "braille: 2x4 dots per cell, the most detail. block: solid half-block bars. "
@@ -75,7 +74,6 @@ OPTION_HELP = {
                      "today.",
     "sort": "Rank processes by CPU or by resident memory. A process using several cores can exceed 100% CPU.",
 }
-BUCKET_COLOR = {"claude": 209, "codex": 75, "cursor": 141, "copilot": 114, "openrouter": 99}
 MODE_LABEL = {"off": "off", "app": "app login", "token": "pasted token"}
 REFRESH_STEPS = (5, 10, 15, 20, 30, 45, 60, 120, 300)
 
@@ -292,6 +290,19 @@ def _uptime(sec: float) -> str:
     d, rem = divmod(int(sec), 86400)
     h, rem = divmod(rem, 3600)
     return f"{d}d {h:02d}:{rem // 60:02d}" if d else f"{h:02d}:{rem // 60:02d}"
+
+
+def _log_scale(values, peak: float) -> list:
+    """Shared log scale per pair; keep background traffic low and leave missing samples blank."""
+    span = math.log1p(max(16384, peak) / 4096)
+    return [None if v is None else math.log1p(v / 4096) / span for v in values]
+
+
+def _short_window(label: str) -> str:
+    short = label.split(" (")[0].replace("-hour", "h").replace("-day", "d")
+    short = short.replace("seven day", "7d").replace("five hour", "5h")
+    short = short.replace("cycle ", "").replace("month ", "").replace("extra usage", "extra")
+    return short.replace("premium interactions", "premium")[:9]
 
 
 def _matches(state: State, *texts) -> bool:
@@ -578,14 +589,15 @@ class Painter:
     def commands(self) -> None:
         cv, st = self.cv, self.s
         y = cv.h - 1
-        cv.fill_bg(y, 0, cv.w, R.SELECT_BG)
         if st.editing or st.filter:
-            text = f" / {st.filter}{'_' if st.editing else ''}   Esc clear"
-            cv.put(y, 0, text, R.AMBER, True, bg=R.SELECT_BG)
+            text = f" / {st.filter}{'_' if st.editing else ''}"
+            cv.put(y, 0, clip(text, cv.w - 12), R.AMBER, True)
+            cv.put(y, cv.w - 11, "Esc", R.HOTKEY, True)
+            cv.put(y, cv.w - 7, "clear", R.MAIN)
             return
         overview = st.view == "overview" and st.focus != "summary"
         label = st.layout if overview else st.view
-        x = cv.put(y, 0, f" {label} ", R.CYAN, True, bg=R.SELECT_BG)
+        x = cv.put(y, 0, f" {label} ", R.CYAN, True)
         keys = [("m", "menu"), ("o", "options")]
         if st.view == "agents":
             keys.insert(0, ("H", "back" if st.inspecting else "health"))
@@ -608,13 +620,16 @@ class Painter:
         keys.append(("a", "symbols"))
         if overview:
             keys.append(("0", "reset"))
-        end = cv.w - 15
+        end = cv.w - 16
         for key, desc in keys:
             if x + len(key) + len(desc) + 3 > end:
                 break
-            x += cv.put(y, x, f" {key} ", R.HOTKEY, True, bg=R.SELECT_BG)
-            x += cv.put(y, x, desc + " ", R.MAIN, bg=R.SELECT_BG)
-        cv.put(y, end, " ? help  q quit ", R.TITLE, True, bg=R.SELECT_BG)
+            x += cv.put(y, x, f" {key} ", R.HOTKEY, True)
+            x += cv.put(y, x, desc + " ", R.MAIN)
+        cv.put(y, end + 1, "?", R.HOTKEY, True)
+        cv.put(y, end + 3, "help", R.MAIN)
+        cv.put(y, end + 9, "q", R.HOTKEY, True)
+        cv.put(y, end + 11, "quit", R.MAIN)
 
     def overview(self) -> None:
         """Panels come from the declarative preset (layout.py); hidden or cramped panels reflow."""
@@ -631,6 +646,7 @@ class Painter:
             "agents": lambda bx, by, bw, bh: self.agents_box(by, bx, bw, bh),
             "fans": lambda bx, by, bw, bh: self.fans_box(by, bx, bw, bh),
             "limits": lambda bx, by, bw, bh: self.limits_panel(by, bx, bw, bh),
+            "health": lambda bx, by, bw, bh: self.health_box(by, bx, bw, bh),
         }
         placed = L.plan(st.layout, w, h, st.hidden, st.split, cpu_h)
         shown = {b for b, *_ in placed}
@@ -639,6 +655,19 @@ class Painter:
             st.focus = lists[0]
         for box_name, bx, by, bw, bh in placed:
             draw[box_name](bx, by + 1, bw, bh)
+            if box_name == "burn" and "limits" not in shown and "limits" not in st.hidden:
+                # On small screens keep the first provider's main quotas in the burn panel's bottom rule.
+                for name, head, color, rows, _ in self._limit_groups():
+                    if not rows:
+                        continue
+                    label = self._provider_label(name)
+                    if head.startswith("stale"):
+                        label += " stale"
+                    parts = [f"{_short_window(lab)} {fmt_pct(pct)}" for lab, pct, *_ in rows[:2]]
+                    text = f"{label}  {'  '.join(parts)}"
+                    if cells(text) <= bw - 4:
+                        tag(self.cv, by + bh, bx + 1, text, fg=color)
+                    break
         if not placed:
             self.cv.put(h // 2, 2, "All panels are hidden · o → layout to show them", R.AMBER)
 
@@ -655,18 +684,39 @@ class Painter:
         count = min(len(rows), max(0, h - 12))
         if count:
             h -= count + 2
-            box(self.cv, h + 1, 0, w, count + 2, "Session health")
-            pw = min(24, max(8, w // 5))
-            for y, row in enumerate(rows[:count], h + 2):
-                project = ljust(clip(sanitize(row.project), pw), pw)
-                line = f"{row.provider:<7} {project}  {row.status:<13}  {sanitize(row.cause)}"
-                self.cv.put(y, 2, line, R.MAIN, maxw=w - 4)
+            self.health_box(h + 1, 0, w, count + 2)
         if w >= 100:
             lw = int(w * 0.56)
             self.agents_box(1, 0, lw, h)
             self.detail_box(1, lw, w - lw, h)
         else:
             self.agents_box(1, 0, w, h)
+
+    def health_box(self, y: int, x: int, w: int, h: int) -> None:
+        """agenthealth records for recent Claude/Codex sessions: provider, project, status and cause."""
+        cv = self.cv
+        rows = getattr(self.m.sensors, "health", ())
+        flagged = sum(1 for r in rows if r.status != "steady")
+        count = f"{len(rows)} session" + ("s" if len(rows) != 1 else "")
+        summary = f"{flagged} flagged" if flagged else count
+        right = f"{summary} · H inspect"
+        if len(right) > w - 23:
+            right = "H inspect" if w >= 32 else "H"
+        box(cv, y, x, w, h, "Session health", right=right, title_color=R.AMBER if flagged else R.GREEN)
+        if not rows:
+            cv.put(y + 1, x + 2, "No requests in 5 min", R.DIM)
+            return
+        pw = min(24, w // 5, w - 26)
+        for yy, row in enumerate(rows[: h - 2], y + 1):
+            color = R.GREEN if row.status == "steady" else R.AMBER
+            cv.put(yy, x + 2, clip(row.provider, 6), R.PROVIDERS.get(row.provider, R.MAIN), True)
+            xx = x + 9
+            if pw >= 5:
+                cv.put(yy, xx, clip(sanitize(row.project), pw), R.MAIN)
+                xx += pw + 2
+            cv.put(yy, xx, clip(row.status, 13), color, row.status != "steady")
+            if xx + 15 <= x + w - 7:
+                cv.put(yy, xx + 15, clip(sanitize(row.cause), x + w - 2 - xx - 15), R.DIM)
 
     def detail_box(self, y: int, x: int, w: int, h: int) -> None:
         """Selected agent's process tree, or metadata of the selected session/job."""
@@ -858,8 +908,15 @@ class Painter:
     def limits_box(self, y: int, x: int, w: int, h: int) -> None:
         """Current 5-hour block with projection, then each plan-limit window the providers last reported."""
         cv, u = self.cv, self.usage
-        box(cv, y, x, w, h, "Pace & limits", title_color=R.GREEN)
         ix, iw, yy, end = x + 2, w - 4, y + 1, y + h - 1
+        groups = self._limit_groups()
+        # A local five-hour spend block is not a provider quota. Keep plan windows visible first.
+        reserved = max(1, len(groups))
+        if end - yy < reserved + 4:
+            box(cv, y, x, w, h, "Plan limits", title_color=R.GREEN)
+            self._draw_limits(yy, ix, iw, end, groups)
+            return
+        box(cv, y, x, w, h, "Pace & limits", title_color=R.GREEN)
         b = u.block
         if b is None:
             cv.put(yy, ix, "5h block  no usage in the last 5 hours", R.DIM)
@@ -885,12 +942,12 @@ class Painter:
                     if cells(now_txt) + cells(end_txt) + 2 <= iw:
                         cv.put(yy, ix + iw - cells(end_txt), end_txt, R.AMBER)
                 yy += 1
-        yy = self._pace_rows(yy, ix, iw, end)
+        yy = self._pace_rows(yy, ix, iw, end - reserved - 1)
         if yy < end:
             cv.put(yy, ix - 1, "─" * (iw + 2), R.FAINT)
             cv.put(yy, ix, " plan limits ", R.DIM)
             yy += 1
-        self._draw_limits(yy, ix, iw, end)
+        self._draw_limits(yy, ix, iw, end, groups)
 
     def _limit_groups(self) -> list:
         """[(provider, head, head color, [(label, pct, resets_at, projected, detail)], notes)]: live readings for
@@ -921,10 +978,16 @@ class Painter:
                 groups.append((name, "local logs", R.DIM, local[name], ()))
             elif name in local_notes:
                 groups.append((name, local_notes[name], R.DIM, [], ()))
+        for name, _, _, rows, _ in groups:
+            if name == "claude" and rows:
+                if not any(row[0] == "5-hour" for row in rows):
+                    rows.append(("5-hour", None, None, None, "not reported"))
+                rows.sort(key=lambda row: 0 if row[0] == "5-hour" else 1 if row[0] == "7-day" else 2)
+        # A provider without data should not displace one with a quota on a short screen.
+        groups.sort(key=lambda group: not group[3])
         return groups
 
-    def _draw_limits(self, yy: int, ix: int, iw: int, end: int) -> int:
-        groups = self._limit_groups()
+    def _draw_limits(self, yy: int, ix: int, iw: int, end: int, groups) -> int:
         need = sum(1 + len(rows) for _, _, _, rows, _ in groups)
         if not groups:
             if yy < end:
@@ -940,7 +1003,7 @@ class Painter:
             if yy >= end:
                 break
             label = self._provider_label(name)
-            cv.put(yy, ix, label, BUCKET_COLOR.get(name, R.TITLE), True)
+            cv.put(yy, ix, label, R.PROVIDERS.get(name, R.TITLE), True)
             extra = " · ".join(notes)
             right = head + (f" · {extra}" if extra and cells(head) + cells(extra) + cells(label) + 5 < iw else "")
             cv.put(yy, ix + iw - min(cells(right), iw - cells(label) - 1), clip(right, iw - cells(label) - 1), color)
@@ -950,22 +1013,24 @@ class Painter:
                 if yy >= end:
                     break
                 if cells(lab) >= label_w:
-                    lab = lab.split(" (")[0]
+                    lab = _short_window(lab)
                 cv.put(yy, ix + 2, clip(lab, label_w - 1), R.MAIN)
                 bx = ix + 2 + label_w
                 if pct is None:
-                    cv.put(yy, bx, clip("reset since last reading", iw - 2 - label_w), R.DIM)
+                    cv.put(yy, bx, clip(detail or "reset since last reading", iw - 2 - label_w), R.DIM)
                     yy += 1
                     continue
                 if bar_w >= 4:
                     meter(cv, yy, bx, bar_w, min(1.0, pct / 100), "temp")
                     bx += bar_w + 1
                 cv.put(yy, bx, f"{pct:3.0f}%", R.grad("temp", min(1.0, pct / 100)), True)
-                tail = (f"→{proj:.0f}% " if proj is not None else "") + (fmt_dur(resets - self.now) if resets else "")
-                if not tail and detail:
-                    tail = detail
-                cv.put(yy, ix + iw - cells(clip(tail, tail_w)), clip(tail, tail_w),
-                       R.RED if (proj or 0) >= 100 else R.DIM)
+                room = ix + iw - bx - 5
+                tail = fmt_dur(resets - self.now) if resets else ""
+                projection = f"→{proj:.0f}% " if proj is not None else ""
+                if len(projection + tail) <= room:
+                    tail = projection + tail
+                tail = clip(tail or detail, room)
+                cv.put(yy, ix + iw - cells(tail), tail, R.RED if (proj or 0) >= 100 else R.DIM)
                 yy += 1
         return yy
 
@@ -975,37 +1040,40 @@ class Painter:
             if yy >= end:
                 break
             label = self._provider_label(name)[:8]
-            cv.put(yy, ix, label, BUCKET_COLOR.get(name, R.TITLE), True)
-            xx = ix + 9
+            cv.put(yy, ix, label, R.PROVIDERS.get(name, R.TITLE), True)
+            xx = ix + min(9, iw - 16)
+            if rows and head.startswith("stale"):
+                cv.put(yy, ix + len(label), "!", R.AMBER, True)
             bars = iw >= 56
-            pieces = []
-            for lab, pct, *_ in rows:
-                if pct is None:
-                    continue
-                short = lab.split(" (")[0].replace("-hour", "h").replace("-day", "d")
-                short = short.replace("cycle ", "").replace("month ", "").replace("extra usage", "extra")
-                short = short.replace("premium interactions", "premium")[:9]
-                pieces.append((short, pct))
-            # Narrow: keep the fullest windows (the ones about to bite), in their original order.
-            room, fit = iw - 9, []
-            for short, pct in sorted(pieces, key=lambda p: -p[1]):
-                need = cells(short) + (10 if bars else 6)
+            pieces = [(_short_window(lab), pct) for lab, pct, *_ in rows]
+            # Fit actual text, keeping the account-wide windows ahead of model-specific quotas.
+            room, fit = ix + iw - xx, set()
+
+            def priority(i):
+                short, pct = pieces[i]
+                if short in ("5h", "7d", "weekly"):
+                    return 0, i
+                return 1, -pct if pct is not None else 1
+
+            for i in sorted(range(len(pieces)), key=priority):
+                short, pct = pieces[i]
+                need = cells(short) + 1 + len(fmt_pct(pct)) + (4 if bars and pct is not None else 0)
                 if need <= room:
-                    fit.append((short, pct))
+                    fit.add(i)
                     room -= need + 1
-            for short, pct in [p for p in pieces if p in fit]:
-                frac = min(1.0, pct / 100)
-                cv.put(yy, xx, short, R.DIM)
-                xx += cells(short) + 1
-                if bars:
+            for i, (short, pct) in enumerate(pieces):
+                if i not in fit:
+                    continue
+                frac = min(1.0, (pct or 0) / 100)
+                xx += cv.put(yy, xx, short + " ", R.DIM)
+                if bars and pct is not None:
                     meter(cv, yy, xx, 4, frac, "temp")
                     xx += 4
-                cv.put(yy, xx, f"{pct:3.0f}%", R.grad("temp", frac), True)
-                xx += 5
-            if not rows or xx == ix + 9:
+                xx += cv.put(yy, xx, fmt_pct(pct), R.grad("temp", frac) if pct is not None else R.DIM, True) + 1
+            if not fit:
                 cv.put(yy, xx, clip(head, ix + iw - xx), color)
-            elif color != R.GREEN and xx + 2 < ix + iw:
-                cv.put(yy, xx, clip(head.split(" · ")[0], ix + iw - xx), color)
+            elif head.startswith("local") and xx + 5 <= ix + iw:
+                cv.put(yy, xx, "local", R.DIM)
             yy += 1
         return yy
 
@@ -1018,7 +1086,7 @@ class Painter:
         live = sum(1 for r in self.live.values() if r.status == "live")
         right = f"{live} live" if live else "local · o → accounts"
         box(self.cv, y, x, w, h, "Limits", right=right, title_color=R.GREEN)
-        self._draw_limits(y + 1, x + 2, w - 4, y + h - 1)
+        self._draw_limits(y + 1, x + 2, w - 4, y + h - 1, self._limit_groups())
 
     def _pace_rows(self, yy: int, ix: int, iw: int, end: int) -> int:
         """Daily pace from the 30-day history scan: averages, month-to-date with a linear projection, and a
@@ -1397,111 +1465,127 @@ class Painter:
 
     # ---------------------------------------------------------------- mem / net
     def mem_box(self, y: int, x: int, w: int, h: int) -> None:
-        cv, snap = self.cv, self.sys
-        box(cv, y, x, w, h, "Memory & disk", title_color=R.GREEN)
-        if snap is None:
-            return
-        iw = w - 2
-        ix = x + 1
-        tot = snap.mem_total
-        lines = []
-
-        def kv(label, value, color=None):
-            def d(yy):
-                cv.put(yy, ix, label, R.DIM)
-                text = clip(value, iw - len(label) - 1)
-                cv.put(yy, ix + iw - cells(text), text, color)
-            return d
-
-        def bar(frac, gradient):
-            def d(yy):
-                meter(cv, yy, ix, iw - 5, frac, gradient)
-                cv.put(yy, ix + iw - 4, rjust(fmt_pct(frac * 100 if frac is not None else None), 4), R.MAIN)
-            return d
-
-        used_f = snap.mem_used / tot if tot else None
-        lines.append((1, kv("Total:", fmt_bytes(tot))))
-        lines.append((1, kv("Used:", fmt_bytes(snap.mem_used), R.grad("mem", used_f or 0))))
-        lines.append((1, bar(used_f, "mem")))
-        if h >= 8:
-            lines.append((1, kv("Available:", fmt_bytes(snap.mem_available))))
-        if snap.mem_wired is not None and h >= 11:
-            lines.append((1, kv("Wired:", fmt_bytes(snap.mem_wired))))
-        sw_f = snap.swap_used / snap.swap_total if snap.swap_total else None
-        lines.append((1, kv("Swap:", f"{fmt_bytes(snap.swap_used)} / {fmt_bytes(snap.swap_total)}" if snap.swap_total else "off")))
-        if snap.swap_total and h >= 9:
-            lines.append((1, bar(sw_f, "swap")))
-        df = snap.disk_used / snap.disk_total if snap.disk_used is not None and snap.disk_total else None
-        lines.append((1, kv("Disk:", f"{fmt_bytes(snap.disk_used, 0)} / {fmt_bytes(snap.disk_total, 0)}")))
-        lines.append((1, bar(df, "disk")))
-        avail = h - 2
-        yy = y + 1
-        for n, d in lines:
-            if yy >= y + 1 + avail:
-                break
-            d(yy)
-            yy += n
-        extra = y + h - 1 - yy
-        if extra >= 2:
-            start = max(self.start, len(snap.history["mem"]) - iw * 2)
-            mem = snap.history["mem"][start:]
-            upper = extra // 2 if extra >= 5 and snap.swap_total else extra
-            graph(cv, yy, ix, iw, upper, mem, 100, "mem")
-            if upper < extra:
-                cv.put(yy + upper, ix, "─" * iw, R.FAINT)
-                tag(cv, yy + upper, ix + 1, "RAM ▲  ▼ Swap", fg=R.MAIN)
-                graph(cv, yy + upper + 1, ix, iw, extra - upper - 1, snap.history["swap"][start:],
-                      100, "swap", mirror=True)
-            if snap.cpu_total is not None:
-                R.time_axis(cv, y + h - 1, ix, iw, len(mem), snap.history["time"])
-
-    def net_box(self, y: int, x: int, w: int, h: int) -> None:
-        cv, snap = self.cv, self.sys
-        scope = "+".join(snap.net_ifaces) if snap and snap.net_ifaces else "no link"
-        box(cv, y, x, w, h, "Network", right=clip(scope, max(6, w // 2 - 4)), title_color=R.grad("down", 0.8))
-        if snap is None:
+        """RAM and swap usage on labeled local ranges; shares and byte counts remain absolute."""
+        cv, s = self.cv, self.sys
+        pressure = s.mem_pressure if s else None
+        color = {"warning": R.AMBER, "critical": R.RED}.get(pressure, R.GREEN)
+        box(cv, y, x, w, h, "Memory", right=f"pressure {pressure}" if pressure and w >= 32 else pressure or "",
+            title_color=color)
+        if s is None:
             return
         ix, iw = x + 1, w - 2
-        sw = min(22, max(16, iw // 2))
-        gw = iw - sw - 1
-        gh = h - 2
-        start = max(self.start, len(snap.history["net_rx"]) - gw * 2)
-        rx_hist, tx_hist = snap.history["net_rx"][start:], snap.history["net_tx"][start:]
-        top = max([v for v in rx_hist + tx_hist if v] + [1024.0])
-        up = max(1, gh // 2)
-        if gw > 4:
-            graph(cv, y + 1, ix, gw, up, rx_hist, top, "down")
-            graph(cv, y + 1 + up, ix, gw, gh - up, tx_hist, top, "up", mirror=True)
-            if snap.cpu_total is not None:
-                R.time_axis(cv, y + h - 1, ix, gw, len(rx_hist), snap.history["time"])
-            for row in range(gh):
-                cv.put(y + 1 + row, ix + gw, "│", R.FAINT)
-        sx = ix + gw + 1
-        peak_rx = max([v for v in rx_hist if v is not None], default=None)
-        peak_tx = max([v for v in tx_hist if v is not None], default=None)
-        rows = [
-            ("▼", fmt_rate(snap.net_rx), R.grad("down", 0.8)),
-            ("top", fmt_rate(peak_rx), R.DIM),
-            ("▲", fmt_rate(snap.net_tx), R.grad("up", 0.8)),
-            ("top", fmt_rate(peak_tx), R.DIM),
-            ("Σ", f"{fmt_bytes(snap.net_rx_total, 0)}▼ {fmt_bytes(snap.net_tx_total, 0)}▲", R.DIM),
-            ("disk R", fmt_rate_short(snap.disk_read), R.grad("disk", 0.8)),
-            ("disk W", fmt_rate_short(snap.disk_write), R.grad("disk", 0.5)),
-        ]
-        for i, (k, v, col) in enumerate(rows[: gh]):
-            cv.put(y + 1 + i, sx, k, col, k in ("▼", "▲"))
-            if v:
-                v = clip(v, sw - cells(k) - 1)
-                cv.put(y + 1 + i, sx + sw - cells(v), v, R.MAIN if k in ("▼", "▲") or k.startswith("disk") else R.DIM)
-        if gh > len(rows) + 1:
-            dh = gh - len(rows)
-            start = max(self.start, len(snap.history["disk_r"]) - sw * 2)
-            reads, writes = snap.history["disk_r"][start:], snap.history["disk_w"][start:]
-            dtop = max([v for v in reads + writes if v] + [1 << 20])
-            dy = y + 1 + len(rows)
-            graph(cv, dy, sx, sw, dh // 2, reads, dtop, "disk")
-            graph(cv, dy + dh // 2, sx, sw, dh - dh // 2, writes, dtop, "up", mirror=True)
-            tag(cv, y + h - 1, sx, "R ▲  ▼ W", fg=R.DIM)
+        gutter = 12
+        start = max(self.start, len(s.history["mem"]) - (iw - gutter) * 2)
+
+        def capacity(yy, name, used, total, gradient):
+            frac = used / total if used is not None and total else None
+            cv.put(yy, ix, name, R.TITLE, True)
+            if frac is None:
+                cv.put(yy, ix + iw - 4, " off" if name == "Swap" else "   —", R.DIM)
+                return
+            value = f"{fmt_bytes(used)} / {fmt_bytes(total)}"
+            if len(value) > iw - 10:
+                value = value.replace("iB", "").replace(" ", "")
+            cv.put(yy, ix + iw - 5 - len(value), value, R.MAIN)
+            cv.put(yy, ix + iw - 4, fmt_pct(frac * 100, 4), R.grad(gradient, frac), True)
+
+        def plot(yy, height, key):
+            values = s.history[key][start:]
+            low = min((v for v in values if v is not None), default=None)
+            if low is None:
+                return
+            high = max(v for v in values if v is not None)
+            # Half-point boundaries and a margin keep tiny fluctuations from filling the plot.
+            lo = max(0, math.floor((low - .1) * 2) / 2)
+            hi = min(100, math.ceil((high + .1) * 2) / 2)
+            cv.put(yy + (height - 1) // 2, ix, f"{lo:g}–{hi:g}%", R.DIM)
+            graph(cv, yy, ix + gutter, iw - gutter, height,
+                  [None if v is None else v - lo for v in values], hi - lo, key)
+
+        def pair(yy, left, right):
+            cv.put(yy, ix, left, R.DIM)
+            cv.put(yy, ix + iw - len(right), right, R.DIM)
+
+        # Reserve one trace per active device before spending extra rows on breakdowns.
+        extra = h - 7 + (not s.swap_total)
+        detail = min(2, extra)
+        paging = extra >= 3
+        charts = h - 5 - detail - paging
+        swap_h = charts // 2 if s.swap_total else 0
+        ram_h = charts - swap_h
+        yy = y + 1
+        capacity(yy, "RAM", s.mem_used, s.mem_total, "mem")
+        plot(yy + 1, ram_h, "mem")
+        yy += 1 + ram_h
+        if detail:
+            pair(yy, f"wired {fmt_mem(s.mem_wired)}", f"comp {fmt_mem(s.mem_compressed)}")
+            yy += 1
+        if detail == 2:
+            app = None
+            if s.mem_wired is not None and s.mem_compressed is not None:
+                app = max(0, s.mem_used - s.mem_wired - s.mem_compressed)
+            pair(yy, f"app ~{fmt_mem(app)}" if app is not None else "app —", f"avail {fmt_mem(s.mem_available)}")
+            yy += 1
+        capacity(yy, "Swap", s.swap_used, s.swap_total, "swap")
+        if swap_h:
+            plot(yy + 1, swap_h, "swap")
+        if paging:
+            pair(yy + 1 + swap_h, f"in {fmt_rate_short(s.swap_in)}", f"out {fmt_rate_short(s.swap_out)}")
+        capacity(y + h - 2, "Disk", s.disk_used, s.disk_total, "disk")
+        if s.cpu_total is not None:
+            R.time_axis(cv, y + h - 1, ix + gutter, iw - gutter, len(s.history["mem"]) - start, s.history["time"])
+
+    def net_box(self, y: int, x: int, w: int, h: int) -> None:
+        """Network and disk each share a scale between the two sides of their rate axis."""
+        cv, s = self.cv, self.sys
+        title = "Network & disk"
+        scope = "+".join(s.net_ifaces) if s and s.net_ifaces else "no link"
+        right = scope
+        if s and s.net_ifaces:
+            totals = f"▼{fmt_mem(s.net_rx_total)} ▲{fmt_mem(s.net_tx_total)}"
+            if len(scope) + len(totals) + 3 <= w - len(title) - 9:
+                right = f"{scope} · {totals}"
+            else:
+                right = totals
+                if len(right) > w - len(title) - 9:
+                    title = "Net/Disk" if len(right) <= w - 17 else "I/O"
+        box(cv, y, x, w, h, title, right=right, title_color=R.grad("down", .8))
+        if s is None:
+            return
+        ix, iw = x + 1, w - 2
+        start = max(self.start, len(s.history["net_rx"]) - iw * 2)
+        sy = y + 1
+        net_h = (h - 1) // 2
+        for sh, a, b, la, lb, ga, gb, ca, cb in (
+            (net_h, "net_rx", "net_tx", "▼", "▲", "down", "up", s.net_rx, s.net_tx),
+            (h - 2 - net_h, "disk_r", "disk_w", "R", "W", "disk", "up", s.disk_read, s.disk_write),
+        ):
+            ha, hb = s.history[a][start:], s.history[b][start:]
+            pa = max((v for v in ha if v is not None), default=None)
+            pb = max((v for v in hb if v is not None), default=None)
+            peak = max(pa or 0, pb or 0)
+            up = sh // 2
+            axis = sy + up
+            graph(cv, sy, ix, iw, up, _log_scale(ha, peak), 1, ga)
+            graph(cv, axis + 1, ix, iw, sh - up - 1, _log_scale(hb, peak), 1, gb, mirror=True)
+            cv.put(axis, ix, "─" * iw, R.FAINT)
+            left, right = f"{la} {fmt_rate(ca)}", f"{lb} {fmt_rate(cb)}"
+            ta, tb = f" peak {fmt_rate_short(pa)} ", f" peak {fmt_rate_short(pb)} "
+            if len(left + right + ta + tb) >= iw:
+                left, right = f"{la} {fmt_rate_short(ca)}", f"{lb} {fmt_rate_short(cb)}"
+                ta, tb = f" ({fmt_mem(pa)})", f"({fmt_mem(pb)}) "
+                if len(left + right + ta + tb) >= iw:
+                    left, right = f"{la}{fmt_rate_short(ca)}", f"{lb}{fmt_rate_short(cb)}"
+                    ta, tb = f"·{fmt_mem(pa)}", f"{fmt_mem(pb)}·"
+            cv.put(axis, ix, left, R.grad(ga, .85), True)
+            rx = ix + iw - len(right)
+            cv.put(axis, rx, right, R.grad(gb, .85), True)
+            if len(left + right + ta + tb) < iw and pa is not None and pb is not None:
+                cv.put(axis, ix + len(left), ta, R.DIM)
+                cv.put(axis, rx - len(tb), tb, R.DIM)
+            sy += sh
+        if s.cpu_total is not None:
+            R.time_axis(cv, y + h - 1, ix, iw, len(s.history["net_rx"]) - start, s.history["time"])
 
     # ---------------------------------------------------------------- tokens
     def _usage_tag(self) -> tuple[str, int]:
@@ -1519,48 +1603,51 @@ class Painter:
     def token_graph(self, y: int, x: int, w: int, h: int, history, layers=(), start: float | None = None) -> None:
         """Per-minute tokens. `layers` [(color, per-minute values)] stack bottom-up to color the area by provider."""
         cv = self.cv
-        if not history or w < 9 or h < 2:
+        if not history or w < 9 or h < 1:
             return
         count = len(history)
         top = max(history)
-        gutter = 6 if w >= 40 and h >= 4 else 0
+        gutter = max(7, len(fmt_tok(top)) + 1) if w >= 40 and h >= 4 else 0
         pw = w - gutter
+        gh = max(1, h - 1)
         if not top:
-            msg = "No tokens in the last hour" if pw >= 28 else "No tokens"
-            cv.put(y + (h - 1) // 2, x + gutter + (pw - len(msg)) // 2, msg, R.DIM)
+            msg = "No tokens in the last hour" if pw >= 26 else "No tokens"
+            cv.put(y + (gh - 1) // 2, x + gutter + (pw - len(msg)) // 2, msg, R.DIM)
         else:
             n = pw * 2
-
-            def fit(series):  # peak-preserving when minutes outnumber dots; even widths otherwise
-                if count > n:
-                    return [max(series[i * count // n:(i + 1) * count // n]) for i in range(n)]
-                return [series[i * count // n] for i in range(n)]
-
-            values = fit(history)
-            gh = h - 1
-            graph(cv, y, x + gutter, pw, gh, values, top, "tok")
-            stacks = [fit(v) for _, v in layers]
-            if len(stacks) > 1:
-                # Color each cell by the provider occupying its vertical midpoint (shape stays exact).
+            # Select the peak minute once per dot. Independently maximizing each layer invents usage.
+            if count > n:
+                indices = [max(range(i * count // n, (i + 1) * count // n), key=history.__getitem__)
+                           for i in range(n)]
+            else:
+                indices = [i * count // n for i in range(n)]
+            graph(cv, y, x + gutter, pw, gh, [history[i] for i in indices], top, "tok")
+            if len(layers) > 1:
                 for col in range(pw):
-                    cum, acc = [], 0.0
-                    for s in stacks:
-                        acc += (s[2 * col] + s[2 * col + 1]) / 2
-                        cum.append(acc)
-                    if not acc:
+                    a, b = indices[2 * col], indices[2 * col + 1]
+                    total = history[a] + history[b]
+                    if not total:
                         continue
+                    # Fit the stack to the visible height of the taller half-cell.
+                    height = max(history[a], history[b]) * gh / top
+                    layer, cumulative = 0, 0
                     for row in range(gh):
                         yy, xx = y + gh - 1 - row, x + gutter + col
                         if cv.ch[yy][xx] in (" ", ""):
-                            continue
-                        mid = (row + 0.5) / gh * top
-                        k = next((i for i, c in enumerate(cum) if c >= mid), len(cum) - 1)
-                        cv.st[yy][xx] = (layers[k][0], False, cv.st[yy][xx][2])
+                            break
+                        mid = (row + min(row + 1, height)) / 2 * total / height
+                        while cumulative < mid and layer < len(layers):
+                            series = layers[layer][1]
+                            cumulative += series[a] + series[b]
+                            layer += 1
+                        cv.st[yy][xx] = (layers[layer - 1][0], False, cv.st[yy][xx][2])
             if gutter:
-                cv.put(y, x, rjust(fmt_tok(top), 5), R.DIM)
+                cv.put(y, x, rjust(fmt_tok(top), gutter - 1), R.DIM)
                 if gh >= 4:
-                    cv.put(y + (gh - 1) // 2, x, rjust(fmt_tok(top / 2), 5), R.DIM)
-                cv.put(y + gh - 1, x, rjust("0", 5), R.DIM)
+                    cv.put(y + (gh - 1) // 2, x, rjust(fmt_tok(top / 2), gutter - 1), R.DIM)
+                cv.put(y + gh - 1, x, rjust("0", gutter - 1), R.DIM)
+        if h == 1:
+            return
         # Clock-time axis on wall-clock minute buckets (last bucket is the current minute).
         ay = y + h - 1
         if start is None:
@@ -1579,116 +1666,129 @@ class Painter:
         cv, u = self.cv, self.usage
         label, color = self._usage_tag()
         box(cv, y, x, w, h, "Token burn", "4", title_color=R.AMBER)
-        tag(cv, y, x + w - 4 - cells(label), label, fg=color, bold=True)
+        if w >= 19 + cells(label):
+            tag(cv, y, x + w - 4 - cells(label), label, fg=color, bold=True)
         ix, iw, ih = x + 1, w - 2, h - 2
         if u.status == "unavailable" or u.total is None:
-            cv.put(y + 1, ix + 1, clip(u.reason or "waiting for Tokenwatch…", iw - 2), R.AMBER if u.status != "unavailable" else R.RED)
+            cv.put(y + 1, ix + 1, clip(u.reason or "waiting for Tokenwatch…", iw - 2), color)
             return
         t = u.total
-        sw = min(46, max(34, iw * 2 // 5))  # three money columns need ≥ 8 cells each ("$123.45*")
-        if iw - sw < 24:  # too narrow for both: the table alone is more informative
-            sw = iw
-        gw = iw - sw - 1
-        if gw >= 9:
-            layers = [(BUCKET_COLOR[b], u.bucket_history.get(b, ())) for b in BUCKETS
-                      if any(u.bucket_history.get(b, ()))]
-            self.token_graph(y + 1, ix, gw, ih, u.history, layers if len(layers) > 1 else (), u.history_start)
-            for row in range(ih):
-                cv.put(y + 1 + row, ix + gw, "│", R.FAINT)
-            if len(layers) > 1 and gw >= 30:  # legend in the top border
-                lx = x + 18
-                for b in BUCKETS:
-                    if any(u.bucket_history.get(b, ())) and lx + len(b) + 3 < x + gw:
-                        cv.put(y, lx, f" ■{b} ", BUCKET_COLOR[b])
-                        lx += len(b) + 4
-        sx = ix + gw + 1 if gw >= 9 else ix
-        self.burn_table(y + 1, sx, sw, ih, compact)
+        active = [b for b in BUCKETS if any(u.bucket_history.get(b, ()))]
+        layers = [(R.PROVIDERS[b], u.bucket_history[b]) for b in active] if len(active) > 1 else ()
+        self._burn_headline(y + 1, ix, iw, t, active)
+        if iw < 62 or compact:
+            # Keep the whole hour visible even when the comparison table won't fit.
+            windows = [("1 hour", t.h1), ("today", t.today)]
+            if ih >= 7:
+                windows.insert(0, ("5 min", t.m5))
+            gh = ih - 1 - len(windows)
+            self.token_graph(y + 2, ix, iw, gh, u.history, layers, u.history_start)
+            for yy, (name, win) in enumerate(windows, y + 2 + gh):
+                cv.put(yy, ix, name, R.DIM)
+                cv.put(yy, ix + 7, rjust(fmt_tok(win.tokens), 7), R.TITLE, True)
+                if iw >= 39:
+                    cached = f"{1 - win.fresh / win.tokens:.0%} cached" if win.tokens else "—"
+                    cv.put(yy, ix + 16, cached, R.DIM)
+                spend = self._burn_cost(win)
+                cv.put(yy, ix + iw - len(spend), spend, R.GREEN if win.any_priced else R.DIM)
+            return
+        sw = min(46, max(36, iw * 2 // 5))
+        gw = iw - sw - 3
+        self.token_graph(y + 2, ix, gw, ih - 1, u.history, layers, u.history_start)
+        for yy in range(y + 2, y + h - 1):
+            cv.put(yy, ix + gw + 1, "│", R.FAINT)
+        self.burn_table(y + 2, ix + gw + 3, sw, ih - 1)
 
-    def burn_table(self, y: int, x: int, w: int, h: int, compact: bool = False) -> None:
-        """Pace and spend side by side for 5 min / 1 hour / today, then provider shares and data health."""
+    @staticmethod
+    def _burn_cost(win, factor=1) -> str:
+        """Leave a cell for the partial-price marker, even for large totals."""
+        if not win.any_priced:
+            return "—" if win.tokens or factor != 1 else "$0"
+        value = win.known_usd * factor
+        text = fmt_usd(value) if value < 1e5 else "$" + fmt_tok(value)
+        return text + ("*" if win.unpriced_share else "")
+
+    def _burn_headline(self, yy: int, x: int, w: int, t, active: list) -> None:
+        cv = self.cv
+        pace, rate = fmt_tok(t.tpm), self._burn_cost(t.m5, 12)
+        unit = " tok/min" if len(pace) + len(rate) + 17 <= w else "/min"
+        xx = x + cv.put(yy, x, pace, R.grad("tok", .9), True)
+        xx += cv.put(yy, xx, unit, R.MAIN)
+        xx += 2
+        xx += cv.put(yy, xx, rate, R.GREEN if t.m5.any_priced else R.DIM, True)
+        xx += cv.put(yy, xx, "/h", R.DIM)
+        if xx + 5 <= x + w:
+            xx += cv.put(yy, xx, " · 5m", R.DIM)
+        leg = sum(len(b) + 2 for b in active)
+        end = x + w
+        if leg and xx + 2 + leg <= end:
+            end -= leg
+            lx = end
+            for b in active:
+                cv.put(yy, lx + 1, "■", R.PROVIDERS[b], True)
+                lx += 2 + cv.put(yy, lx + 2, b, R.MAIN)
+        fresh = f"{fmt_tok(t.fresh_tpm)} fresh/min"
+        if xx + 3 + len(fresh) <= end:
+            cv.put(yy, xx + 3, fresh, R.DIM)
+
+    def burn_table(self, y: int, x: int, w: int, h: int) -> None:
+        """Aligned time windows and complete provider breakdowns, never a partial provider list."""
         cv, u = self.cv, self.usage
         t = u.total
-        day_min = max(1.0, (self.now - u.day_start) / 60) if u.day_start else None
-        cw = max(7, (w - 10) // 3)
-        lw = w - 3 * cw
-
-        def cache(win):
-            return f"{1 - win.fresh / win.tokens:.0%}" if win.tokens else "—"
-
-        def per_hour(win, minutes):
-            if not win.any_priced or not minutes:
-                return "—"
-            return fmt_usd(win.known_usd * 60 / minutes) + ("*" if win.unpriced_share else "")
-
-        today_min = day_min or 0
-        rows = [  # (priority, label, [5m, 1h, today], color)
-            (0, "", ["5 min", "1 hour", "today"], R.DIM),
-            (0, "tok/min", [fmt_tok(t.m5.tokens / 5), fmt_tok(t.h1.tokens / 60),
-                            fmt_tok(t.today.tokens / today_min) if today_min else "—"], R.grad("tok", 0.85)),
-            (1, "$/hour", [per_hour(t.m5, 5), per_hour(t.h1, 60), per_hour(t.today, today_min)], R.GREEN),
-            (2, "spent", [self._usd(t.m5), self._usd(t.h1), self._usd(t.today)], R.MAIN),
-            (3, "tokens", [fmt_tok(t.m5.tokens), fmt_tok(t.h1.tokens), fmt_tok(t.today.tokens)], R.MAIN),
-            (4, "fresh/min", [fmt_tok(t.m5.fresh / 5), fmt_tok(t.h1.fresh / 60),
-                              fmt_tok(t.today.fresh / today_min) if today_min else "—"], R.MAIN),
-            (6, "cached", [cache(t.m5), cache(t.h1), cache(t.today)], R.DIM),
-        ]
-        active = [b for b in BUCKETS if u.buckets.get(b) and u.buckets[b].today.tokens]
-        prov = [(5, b) for b in active] or [(5, None)]
-        last = fmt_age(self.now - u.last_event) if u.last_event else "—"
-        priced = f"{1 - t.today.unpriced_share:.0%} priced" if t.today.tokens else f"prices {u.prices}"
-        foot = f"last {last} · {priced}" + (f" · cursor {fmt_age(u.cursor_age)}" if u.cursor_age is not None else "")
-        extra = []  # (priority, text, color)
-        b = u.block
-        if b is not None:
-            proj = b.projected(self.now)
-            txt = f"5h block {fmt_dur(b.end - self.now)} left · {self._usd(b.win)}"
-            if proj and proj[1] is not None:
-                txt += f" → {fmt_usd(proj[1])}"
-            extra.append((3, txt, R.AMBER))
-        lim = [(name, lab, pct) for name, _, _, rows, _ in self._limit_groups()
-               for lab, pct, *_ in rows if pct is not None]
-        if lim:
-            txt = " · ".join(f"{name} {lab.split(' (')[0]} {pct:.0f}%" for name, lab, pct in lim)
-            extra.append((6, "limits " + txt, R.grad("temp", max(p for *_, p in lim) / 100)))
-        items = ([("row", r) for r in rows] + [("ext", e) for e in extra] + [("sep", None)]
-                 + [("prov", p) for p in prov] + [("foot", foot)])
-        prio = {"row": lambda r: r[0], "sep": lambda _: 5, "prov": lambda p: p[0], "foot": lambda _: 4,
-                "ext": lambda e: e[0]}
-        if compact:
-            h = min(h, 5)
-        keep = sorted(range(len(items)), key=lambda i: (prio[items[i][0]](items[i][1]), i))[:h]
+        windows = (t.m5, t.h1, t.today)
+        minutes = (5, 60, max(1.0, (self.now - u.day_start) / 60) if u.day_start else None)
+        cw = (w - 9) // 3
         yy = y
-        for i in sorted(keep):
-            kind, data = items[i]
-            if kind == "row":
-                _, label, vals, color = data
-                cv.put(yy, x, label, R.DIM)
-                for c, v in enumerate(vals):
-                    v = clip(v, cw - 1)
-                    head = label == ""
-                    cv.put(yy, x + lw + c * cw + cw - cells(v), v, R.DIM if head else color, not head and c == 0)
-            elif kind == "sep":
-                cv.put(yy, x, "─" * w, R.FAINT)
-                cv.put(yy, x + 1, " providers · today ", R.DIM)
-            elif kind == "prov":
-                b = data[1]
-                if b is None:
-                    cv.put(yy, x, "no usage today", R.DIM)
-                else:
-                    bb = u.buckets[b]
-                    share = bb.today.tokens / t.today.tokens if t.today.tokens else 0
-                    cv.put(yy, x, b, BUCKET_COLOR[b], True)
-                    tail = f"{fmt_tok(bb.tpm) + '/m':>8} {clip(self._usd(bb.today), 8):>8}"
-                    bw = max(0, w - 8 - 17 - 5)
-                    for k in range(bw):
-                        cv.put(yy, x + 7 + k, "■", BUCKET_COLOR[b] if k < round(share * bw) else R.FAINT)
-                    cv.put(yy, x + 7 + bw + 1, f"{share:3.0%}", R.DIM)
-                    cv.put(yy, x + w - cells(tail), tail, R.MAIN if bb.m5.tokens else R.DIM)
-            elif kind == "ext":
-                cv.put(yy, x, clip(data[1], w), data[2])
-            else:
-                cv.put(yy, x, clip(data, w), R.DIM)
+
+        def line(label, vals, color):
+            nonlocal yy
+            cv.put(yy, x, label, R.DIM)
+            for col, value in enumerate(vals):
+                cv.put(yy, x + w - (2 - col) * cw - len(value), value, color, not label or col == 0)
             yy += 1
+
+        line("", ("5 min", "1 hour", "today"), R.TITLE)
+        line("tok/min", (fmt_tok(v.tokens / m if m else None) for v, m in zip(windows, minutes)), R.grad("tok", .85))
+        line("$/hour", (self._burn_cost(v, 60 / m) if m else "—" for v, m in zip(windows, minutes)), R.GREEN)
+        if h >= 4:
+            line("spent", map(self._burn_cost, windows), R.MAIN)
+        if h >= 5:
+            line("tokens", (fmt_tok(v.tokens) for v in windows), R.MAIN)
+
+        active = [b for b in BUCKETS if b in u.buckets and u.buckets[b].today.tokens]
+        remaining = y + h - yy
+        show_mix = active and remaining >= len(active) + 1
+        spare = remaining - (len(active) + 1 if show_mix else 0)
+        if spare:
+            line("cached", (f"{1 - v.fresh / v.tokens:.0%}" if v.tokens else "—" for v in windows), R.DIM)
+        if spare >= 2:
+            line("fresh/min", (fmt_tok(v.fresh / m if m else None) for v, m in zip(windows, minutes)), R.MAIN)
+        if show_mix:
+            cv.put(yy, x, "─" * w, R.FAINT)
+            cv.put(yy, x + 1, " today by provider ", R.DIM)
+            yy += 1
+            thick, thin = ("━", "─") if cv.unicode else ("=", "-")
+            for b in active:
+                bb = u.buckets[b]
+                share = bb.today.tokens / t.today.tokens
+                color = R.PROVIDERS[b]
+                cv.put(yy, x, b, color, True)
+                bw = w - 30
+                fill = round(share * bw)
+                cv.put(yy, x + 7, thick * fill, color, True)
+                cv.put(yy, x + 7 + fill, thin * (bw - fill), R.FAINT)
+                tail = f"{share:4.0%} {fmt_tok(bb.tpm) + '/m':>8} {self._burn_cost(bb.today):>8}"
+                cv.put(yy, x + w - len(tail), tail, R.MAIN if bb.m5.tokens else R.DIM)
+                yy += 1
+        if yy < y + h and u.block:
+            block = u.block
+            text = f"5h block  {fmt_dur(block.end - self.now)} left · {self._burn_cost(block.win)}"
+            cv.put(yy, x, clip(text, w), R.AMBER)
+            yy += 1
+        if yy < y + h:
+            last = fmt_age(self.now - u.last_event) if u.last_event else "—"
+            priced = f"{1 - t.today.unpriced_share:.0%} priced" if t.today.tokens else f"prices {u.prices}"
+            cv.put(yy, x, f"last {last} · {priced}", R.DIM, maxw=w)
 
     @staticmethod
     def _rate(win) -> str:
@@ -1981,7 +2081,7 @@ class Painter:
                     align = ljust if name in ("source", "key", "model") else rjust
                     color = R.TITLE if s is None else R.DIM if quiet else R.MAIN
                     if s and name == "source":
-                        color = BUCKET_COLOR.get(s.bucket, R.MAIN)
+                        color = R.PROVIDERS.get(s.bucket, R.MAIN)
                     elif s and name == "tok/min":
                         color = R.AMBER if s.m5.tokens else R.DIM
                     elif s and name in ("1h $", "$/hr", "today $"):
@@ -2050,7 +2150,7 @@ class Painter:
             bb = u.buckets[b]
             lines.append((("bucket", b), [b, "all models", fmt_tok(bb.tpm), fmt_tok(bb.today.tokens),
                                           self._usd(bb.today), f"{bb.today.unpriced_share * 100:.0f}%" if bb.today.tokens else "—"],
-                          [BUCKET_COLOR[b], R.TITLE, R.grad("tok", 0.8), R.MAIN, R.GREEN, R.DIM], True))
+                          [R.PROVIDERS[b], R.TITLE, R.grad("tok", 0.8), R.MAIN, R.GREEN, R.DIM], True))
             for mrow in u.models:
                 if mrow.bucket != b or not _matches(st, b, mrow.model):
                     continue
@@ -2344,6 +2444,9 @@ def handle_key(state: State, key: int | str) -> bool:
     if state.view == "fans" and key in (curses.KEY_UP, curses.KEY_DOWN, "j", "k"):
         state.fan_index += 1 if key in (curses.KEY_DOWN, "j") else -1
         return True
+    if ch == "H" and state.view != "agents":  # from any view: open the session-health inspector
+        state.view, state.focus, state.inspecting = "agents", "agents", True
+        return True
     if state.view == "agents":
         if ch == "H" or (state.inspecting and key == 27):
             state.inspecting = not state.inspecting
@@ -2484,6 +2587,7 @@ def run(stdscr, mon: Monitor) -> None:
     known = {p.name for p in mon.limits.providers}
     state.accounts = {k: v for k, v in state.accounts.items() if k in known and v in ("app", "token")}
     saved = config.snapshot(state)
+    active_theme = None
     next_tick = time.monotonic()
     while True:
         now = time.monotonic()
@@ -2495,9 +2599,14 @@ def run(stdscr, mon: Monitor) -> None:
                 next_tick = now + interval
         h, w = stdscr.getmaxyx()
         mon.apply_accounts(state)
-        R.apply_theme(state.theme)
+        if active_theme != (state.theme, state.theme_bg):
+            active_theme = (state.theme, state.theme_bg)
+            R.apply_theme(state.theme)
+            scr.theme_bg = (state.theme_bg or R.FORCE_BG) and R.BG != -1
+            # Reclaim the finite curses pair table when previewing multiple palettes.
+            scr.pairs.clear()
+            stdscr.clearok(True)
         R.GRAPH_SYMBOL = state.graph_symbol
-        scr.theme_bg = (state.theme_bg or R.FORCE_BG) and R.BG != -1
         cv = Canvas(w, h, uni and not state.ascii)
         Painter(mon, state, cv).draw()
         scr.blit(cv)

@@ -21,12 +21,13 @@ Tokenwatch checkout at `~/Projects/tokenwatch/tokenwatch.py`.
 | Panel | Contents |
 |---|---|
 | ¹ cpu | Total CPU braille graph mirrored with GPU utilization, user/system split, per-core meters and sparklines, performance/efficiency cluster temperatures, system power with adapter and battery rails, battery state, load average, GPU renderer/tiler/VRAM, uptime |
-| mem | Used / available / wired memory, swap, data volume |
-| net | `en*` links with a routable address: down/up graph, current and peak rates, totals, disk read/write |
-| ⁴ token burn | Provider-stacked tokens per minute over the last hour; 5 min / 1 hour / today pace, $/hour, spend and cache share; provider shares; current 5-hour block and plan-limit summary |
+| Memory | RAM and swap histories with local percentage ranges, pressure status, wired, compressed and available memory, estimated app memory, paging rates and disk capacity |
+| Network & disk | Mirrored download/upload and disk read/write histories on paired log scales. Current rates, recent peaks (in parentheses or next to `·` in narrow panels), and totals for active `en*` links |
+| ⁴ Token burn | Five-minute token pace and hourly cost rate, last hour by minute, and totals for the hour and today. Wider panels compare windows, cache and provider shares |
 | limits | Plan windows per provider (5-hour, weekly, billing cycle, monthly quotas): % used, projection to reset, time to reset. Live for connected accounts, otherwise from local logs |
 | ² proc | All readable processes with CPU sparkline, threads, user, RSS and the agent tree each belongs to |
 | ³ agents | Local agent clients and services (self vs tree CPU), cloud jobs, metered sessions active today with 5-minute pace, $/hr, today and last-hour totals |
+| Session health | Recent Claude and Codex sessions, status and cause. Press `H` to inspect or hide the panel under Options › layout |
 | ⁵ fans | Every SMC fan: RPM against target and rated range, history, temperatures and power |
 
 Views: `1` overview, `2` processes, `3` agents with a per-agent process tree or session detail, `4` usage (burn, pace & limits, provider/model table), `5` or `f` fans and thermals.
@@ -36,12 +37,14 @@ Click the top-right `-` / `+` or press those keys to change the sampling interva
 
 Press `m` for the menu, `o` for Options. Options has tabs (general, cpu, layout, agents, accounts); `Tab` or `1`–`5` change tab, `↑↓` select, `←→` change, `Esc` closes. Every change is saved to `~/.config/agenttop/config.json` (`$XDG_CONFIG_HOME` honored).
 
-- **Themes:** Default, Nord, Gruvbox, Dracula, Tokyo Night, Catppuccin Mocha, One Dark, Solarized Dark, Everforest, Rosé Pine, Kanagawa, Matrix, Monochrome, and the light themes Solarized Light, Catppuccin Latte and GitHub Light (light themes always paint their background). Graph symbols: braille, block or tty.
+- **Themes:** Preview with `←` / `→` under Options › general. Dark: Default, Nord, Gruvbox, Dracula, Tokyo Night, Catppuccin Mocha, One Dark, Solarized Dark, Everforest, Rosé Pine, Kanagawa, Matrix, GitHub Dark, Graphite, Slate and Monochrome. Light: Paper, Solarized Light, Catppuccin Latte and GitHub Light (always paint their background). Graph symbols: braille, block or tty.
 - **Layout:** `l` cycles balanced, processes, agents, stacked, lists, telemetry and studio. Every panel can be hidden in Options › layout; the rest reflow. `[` / `]` resize columns, `{` / `}` resize CPU, `0` resets.
 - **Agents:** `p` moves metered sessions above local processes. When the panel is short and unfocused, services, idle sessions and unconfigured cloud sources fold into summary lines; `Tab` focuses it and shows everything.
 - **Usage view:** 5-hour block with end-of-block projection; today / 7-day / 30-day pace, month-to-date and projection with a 30-day spark (Tokenwatch's log cache, read in memory only); plan limits.
 
 ## Live plan limits (opt-in)
+
+Claude's `5h` session and `7d` weekly windows appear together under **Limits** or on `4` for usage. These are provider percentages, not the local five-hour spend block. `—` means no current reading, not 0%. If the overview is cramped, use `4` to see plan limits.
 
 Options › accounts connects providers so their plan limits refresh live (every 5–300 s, default 15 s, plus a re-read whenever local logs show new usage for that provider, at most every 5 s):
 

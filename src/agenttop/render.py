@@ -105,9 +105,30 @@ THEMES = {
     "Matrix": {"BG": 232, "BORDER": 22, "TITLE": 46, "HOTKEY": 118, "MAIN": 40, "DIM": 28, "FAINT": 234,
                "CYAN": 46, "GREEN": 46, "AMBER": 154, "RED": 196, "SELECT_BG": 22,
                "gradients": {k: (22, 28, 34, 40, 46, 82, 118, 154, 190) for k in _BASE_GRADIENTS}},
-    "Monochrome": {"BORDER": 241, "TITLE": 255, "HOTKEY": 255, "MAIN": 252, "DIM": 245, "FAINT": 238,
+    "GitHub Dark": {"BG": 233, "BORDER": 240, "TITLE": 255, "HOTKEY": 75, "MAIN": 252, "DIM": 246, "FAINT": 237,
+                    "CYAN": 75, "GREEN": 71, "AMBER": 179, "RED": 203, "SELECT_BG": 237,
+                    "gradients": {"cpu": (24, 25, 32, 68, 75, 117, 114, 179, 209, 203),
+                                  "gpu": (60, 61, 98, 141, 183), "mem": (23, 29, 35, 71, 114, 150),
+                                  "down": (24, 25, 32, 75, 117), "up": (60, 98, 141, 183, 189),
+                                  "tok": (94, 136, 172, 179, 221), "temp": (29, 71, 114, 179, 209, 203)}},
+    "Graphite": {"BG": 234, "BORDER": 241, "TITLE": 255, "HOTKEY": 152, "MAIN": 251, "DIM": 246, "FAINT": 238,
+                 "CYAN": 152, "GREEN": 108, "AMBER": 180, "RED": 174, "SELECT_BG": 238,
+                 "gradients": {"cpu": (240, 243, 246, 249, 252, 255), "mem": (240, 243, 246, 108, 151),
+                               "down": (240, 244, 248, 152), "up": (240, 243, 246, 250),
+                               "tok": (241, 245, 249, 180, 223), "temp": (243, 248, 108, 180, 174)}},
+    "Slate": {"BG": 235, "BORDER": 60, "TITLE": 253, "HOTKEY": 153, "MAIN": 250, "DIM": 246, "FAINT": 238,
+              "CYAN": 110, "GREEN": 109, "AMBER": 180, "RED": 175, "SELECT_BG": 238,
+              "gradients": {"cpu": (60, 67, 103, 110, 152, 153), "mem": (60, 66, 109, 152),
+                            "down": (60, 67, 110, 153), "up": (60, 103, 146, 189),
+                            "tok": (60, 103, 146, 152, 189), "temp": (66, 109, 152, 180, 175)}},
+    "Monochrome": {"BG": 233, "BORDER": 241, "TITLE": 255, "HOTKEY": 255, "MAIN": 252, "DIM": 246, "FAINT": 238,
                    "CYAN": 250, "GREEN": 252, "AMBER": 254, "RED": 255, "SELECT_BG": 238,
                    "gradients": {k: (240, 242, 244, 246, 248, 250, 252, 254) for k in _BASE_GRADIENTS}},
+    "Paper": {"light": True, "BG": 254, "BORDER": 246, "TITLE": 233, "HOTKEY": 24, "MAIN": 236,
+              "DIM": 241, "FAINT": 250, "CYAN": 24, "GREEN": 22, "AMBER": 94, "RED": 124, "SELECT_BG": 250,
+              "gradients": {"cpu": (245, 243, 241, 239, 237, 235), "mem": (245, 243, 241, 239, 22),
+                            "down": (245, 242, 239, 24), "up": (245, 242, 239, 235),
+                            "tok": (245, 242, 239, 94), "temp": (243, 240, 22, 94, 124)}},
     "Solarized Light": {"light": True, "BG": 230, "BORDER": 244, "TITLE": 235, "HOTKEY": 166, "MAIN": 240,
                         "DIM": 245, "FAINT": 187, "CYAN": 31, "GREEN": 64, "AMBER": 136, "RED": 160,
                         "SELECT_BG": 187,
@@ -131,6 +152,10 @@ THEMES = {
 }
 
 
+_DEFAULT_PROVIDERS = {"claude": 209, "codex": 75, "cursor": 141, "copilot": 114, "openrouter": 99}
+PROVIDERS = _DEFAULT_PROVIDERS.copy()
+
+
 def apply_theme(name: str) -> None:
     """Swap the semantic roles and graph ramps in place; drawing code reads them at call time."""
     theme = THEMES.get(name, THEMES["Default"])
@@ -146,6 +171,16 @@ def apply_theme(name: str) -> None:
         if key not in theme.get("gradients", {}) and theme.get("gradients"):
             GRADIENTS[key] = theme["gradients"].get({"gpu": "up", "swap": "temp", "disk": "mem"}[key], GRADIENTS[key])
     BASIC.clear()
+    if name == "Monochrome":
+        PROVIDERS.update(claude=254, codex=246, cursor=250, copilot=252, openrouter=248)
+        # Several roles share the same gray. Don't remap those grays to red/green in basic terminals.
+        BASIC.update((i, 7) for i in range(232, 256))
+        return
+    if theme:
+        PROVIDERS.update(claude=g["AMBER"], codex=g["CYAN"], cursor=grad("gpu", 0.8),
+                         copilot=g["GREEN"], openrouter=grad("up", 0.8))
+    else:
+        PROVIDERS.update(_DEFAULT_PROVIDERS)
     BASIC.update({g["BORDER"]: 7, g["TITLE"]: 7, g["HOTKEY"]: 1, g["MAIN"]: 7, g["DIM"]: 7, g["FAINT"]: 0,
                   g["CYAN"]: 6, g["GREEN"]: 2, g["AMBER"]: 3, g["RED"]: 1})
 
@@ -278,7 +313,7 @@ class Canvas:
 ASCII_MAP = {
     "─": "-", "│": "|", "┌": "+", "┐": "+", "└": "+", "┘": "+", "├": "+", "┤": "+", "┬": "+", "┴": "+",
     "■": "#", "▲": "^", "▼": "v", "…": "~", "·": ".", "°": "o", "↑": "^", "↓": "v", "█": "#", "▏": "|",
-    "—": "-", "−": "-", "×": "x", "Σ": "T",
+    "—": "-", "−": "-", "–": "-", "×": "x", "Σ": "T",
 }
 
 

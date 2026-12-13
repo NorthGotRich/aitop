@@ -1,0 +1,105 @@
+import unittest
+from datetime import datetime
+from types import SimpleNamespace
+
+from agenthealth import Record
+from agenttop import limits as LM, render as R
+from agenttop.ui import Painter, State
+from agenttop.usage import LimitRow, UsageModel
+from test_usage import fake_monitor, row
+
+NOW = datetime(2026, 6, 8, 12).timestamp()
+
+
+class DashboardTest(unittest.TestCase):
+    def test_claude_session_and_weekly_survive_fuller_secondary_windows(self):
+        mon = fake_monitor()
+        for pct in (0, 31, 100):
+            windows = (LM.Window('7-day Opus', 100), LM.Window('7-day', 100), LM.Window('5-hour', pct))
+            mon.limits.snapshot = lambda: {'claude': LM.Reading('claude', 'live', windows, fetched_at=NOW)}
+            cv = R.Canvas(28, 4)
+            Painter(mon, State(), cv, NOW).limits_panel(0, 0, 28, 4)
+            self.assertIn(f'5h {pct}% 7d 100%', cv.text())
+
+    def test_small_overview_keeps_quotas_without_overwriting_provider_legend(self):
+        model = UsageModel()
+        model.set_rows([row(NOW - 60, 180000, rep=0.89), row(NOW - 120, 2000, bucket="codex")])
+        mon = fake_monitor(model.snapshot(NOW))
+        mon.limits.snapshot = lambda: {"claude": LM.Reading("claude", "live", (
+            LM.Window("7-day", 98), LM.Window("5-hour", 12)))}
+        cv = R.Canvas(80, 24)
+        Painter(mon, State(), cv, NOW).draw()
+        self.assertIn("■claude ■codex", cv.text())
+        self.assertRegex(cv.text(), r"claude +5h 12% +7d 98%")
+
+    def test_missing_session_not_shown_as_unused(self):
+        mon = fake_monitor()
+        mon.limits.snapshot = lambda: {'claude': LM.Reading('claude', 'live', (LM.Window('7-day', 83),))}
+        for height, label in ((4, '5h —'), (8, 'not reported')):
+            cv = R.Canvas(28, height)
+            Painter(mon, State(), cv, NOW).limits_panel(0, 0, 28, height)
+            self.assertIn(label, cv.text())
+            self.assertIn('83%', cv.text())
+            self.assertNotIn('0%', cv.text())
+
+    def test_usage_keeps_plan_limits_distinct_from_local_block(self):
+        model = UsageModel()
+        model.set_rows([row(NOW - 60, rep=2)])
+        limits = (LimitRow('claude', '7-day', 89, NOW + 36000, 128, 'local'),
+                  LimitRow('claude', '5-hour', 14, NOW + 3600, 19, 'local'))
+        mon = fake_monitor(model.snapshot(NOW, limits=limits))
+        for width, height in ((80, 24), (110, 24), (120, 36), (160, 48)):
+            cv = R.Canvas(width, height)
+            Painter(mon, State(view='usage'), cv, NOW).draw()
+            self.assertRegex(cv.text(), r'5(?:-hour|h)[^\n]*14%')
+            self.assertRegex(cv.text(), r'7(?:-day|d)[^\n]*89%')
+
+    def test_monochrome_has_no_reverse_strip_or_colored_providers(self):
+        self.addCleanup(R.apply_theme, 'Default')
+        R.apply_theme('Monochrome')
+        for state in (State(), State(editing=True, filter='a' * 100)):
+            cv = R.Canvas(80, 24)
+            Painter(fake_monitor(), state, cv).commands()
+            self.assertIn('Esc clear' if state.editing else '? help  q quit', cv.text())
+            self.assertTrue(all(bg == -1 and R.basic_color(fg) == 7 for fg, _, bg in cv.st[-1]))
+        self.assertTrue(all(232 <= color <= 255 for color in R.PROVIDERS.values()))
+
+    def test_pace_and_partial_rate_survive_compact_width(self):
+        model = UsageModel()
+        model.set_rows([row(NOW - 60, 98000, rep=0.89), row(NOW - 120, 2000, bucket='codex')])
+        for w, h in ((28, 6), (32, 7), (56, 10), (80, 14), (142, 14)):
+            cv = R.Canvas(w + 2, h)
+            Painter(fake_monitor(model.snapshot(NOW)), State(), cv, NOW).burn_box(0, 0, w, h)
+            self.assertIn('20.0k', cv.text())
+            self.assertIn('$10.68*/h', cv.text())
+            self.assertRegex(cv.text(), '[\u2801-\u28ff]')
+            self.assertTrue(all(line[w - 1:] == ['│', ' ', ' '] for line in cv.ch[1:-1]))
+            if w >= 80:
+                self.assertIn('98%', cv.text())
+                self.assertIn(' 2%', cv.text())
+
+    def test_narrow_health_does_not_spill_into_neighbor(self):
+        mon = fake_monitor()
+        mon.sensors.health = (Record('hidden', 'claude', 'project' * 10, 'context break', 'long cause'),)
+        cv = R.Canvas(60, 3)
+        Painter(mon, State(), cv).health_box(0, 0, 28, 3)
+        self.assertIn('context break', cv.text())
+        self.assertEqual(''.join(cv.ch[1][27:]).rstrip(), '│')
+
+    def test_minimum_panels_keep_both_directions_and_small_memory_changes(self):
+        mon = fake_monitor()
+        history = dict(time=[1, 2, 3], cpu=[10, 20, 30], mem=[80, 80.4, 80.8], swap=[30, 30.5, 31],
+                       net_rx=[20, 0, 1000000], net_tx=[1000, 0, 0], disk_r=[0, 20000, 0], disk_w=[500, 0, 0])
+        mon.sys = SimpleNamespace(history=history, cpu_total=30, mem_used=808, mem_total=1000, mem_pressure=None,
+                                  swap_used=31, swap_total=100, disk_used=100, disk_total=200, net_ifaces=('en0',),
+                                  net_rx_total=2000000, net_tx_total=2000, net_rx=1000000, net_tx=0,
+                                  disk_read=0, disk_write=0)
+        cv = R.Canvas(56, 8)
+        painter = Painter(mon, State(), cv)
+        painter.mem_box(0, 0, 28, 7)
+        painter.net_box(0, 28, 28, 8)
+        for y in (2, 4):
+            self.assertGreater(len(set(cv.ch[y][13:27])), 1)
+        for y in (1, 3, 4, 6):
+            self.assertRegex(''.join(cv.ch[y][29:55]), '[\u2801-\u28ff]')
+        self.assertIn("20K", "".join(cv.ch[5][29:55]))  # read peak remains after the disk goes idle

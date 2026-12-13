@@ -1,6 +1,7 @@
 """Host and process sampling with psutil; no subprocess per frame."""
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import socket
@@ -93,6 +94,23 @@ class SystemSnapshot:
     thread_count: int
     boot: float
     history: dict = field(default_factory=dict, compare=False)  # name -> list[float|None]
+    mem_pressure: str | None = None  # macOS system pressure state, not the percentage of RAM used
+    swap_in: float | None = None  # psutil paging counters, bytes/s
+    swap_out: float | None = None
+
+
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_LIBC.sysctlbyname.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                               ctypes.c_void_p, ctypes.c_size_t]
+
+
+def sysctl_int(name: str) -> int | None:
+    """Numeric sysctl read in-process (cheap enough per frame); None when the key is missing."""
+    buf = ctypes.c_uint64(0)
+    size = ctypes.c_size_t(ctypes.sizeof(buf))
+    if _LIBC.sysctlbyname(name.encode(), ctypes.byref(buf), ctypes.byref(size), None, 0) != 0:
+        return None
+    return buf.value & ((1 << (8 * size.value)) - 1) if size.value < 8 else buf.value
 
 
 def sysctl(name: str) -> str:
@@ -209,6 +227,7 @@ class SystemSampler:
         self.prev_net: dict = {}
         self.hist = {k: History() for k in ("time", "cpu", "cpu_sys", "mem", "swap", "net_rx", "net_tx",
                                             "disk_r", "disk_w", "gpu")}
+        self.prev_swap: tuple[int, int] | None = None
         self.prev_times = psutil.cpu_times(percpu=True)
         self.core_hist: list[History] = []
         self.core_last: list[float] = []
@@ -255,9 +274,16 @@ class SystemSampler:
         tx = sum(r[1] for r in nrates.values()) if nrates else None
         procs = self.procs.update(self.scan(), now)
         used = vm.total - vm.available
+        level = sysctl_int("kern.memorystatus_vm_pressure_level")
+        pressure = {1: "normal", 2: "warning", 4: "critical"}.get(level)
+        compressed = sysctl_int("vm.compressor_bytes_used")
+        swap_in = swap_out = None
+        if self.prev_swap is not None and elapsed > 0 and sw.sin >= self.prev_swap[0] and sw.sout >= self.prev_swap[1]:
+            swap_in, swap_out = (sw.sin - self.prev_swap[0]) / elapsed, (sw.sout - self.prev_swap[1]) / elapsed
+        self.prev_swap = (sw.sin, sw.sout)
         for k, v in (("time", now), ("cpu", cpu_total), ("cpu_sys", cpu_sys),
                      ("mem", 100.0 * used / vm.total if vm.total else None),
-                     ("swap", sw.percent if sw.total else None), ("net_rx", rx), ("net_tx", tx),
+                     ("swap", 100.0 * sw.used / sw.total if sw.total else None), ("net_rx", rx), ("net_tx", tx),
                      ("disk_r", dr), ("disk_w", dw)):
             self.hist[k].push(v)
         history = {k: h.values() for k, h in self.hist.items()}
@@ -266,8 +292,9 @@ class SystemSampler:
             t=now, wall=time.time(), cpu_total=cpu_total, per_core=per_core if not first else tuple(),
             cpu_user=cpu_user, cpu_sys=cpu_sys,
             load=os.getloadavg(), mem_total=vm.total, mem_used=used, mem_available=vm.available,
-            mem_wired=getattr(vm, "wired", None), mem_compressed=None,
-            swap_total=sw.total, swap_used=sw.used, battery=battery, disk_used=disk_used, disk_total=disk_total,
+            mem_wired=getattr(vm, "wired", None), mem_compressed=compressed,
+            swap_total=sw.total, swap_used=sw.used, mem_pressure=pressure, swap_in=swap_in, swap_out=swap_out,
+            battery=battery, disk_used=disk_used, disk_total=disk_total,
             disk_read=dr, disk_write=dw, net_rx=rx, net_tx=tx, net_ifaces=tuple(sorted(net_now)),
             net_rx_total=sum(v[0] for v in net_now.values()), net_tx_total=sum(v[1] for v in net_now.values()),
             procs=tuple(procs), proc_count=len(procs), thread_count=sum(p.threads or 0 for p in procs),
