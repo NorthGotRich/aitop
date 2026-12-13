@@ -1122,29 +1122,64 @@ class Painter:
             return "partial data", R.AMBER
         return "live", R.GREEN
 
-    def token_graph(self, y: int, x: int, w: int, h: int, history) -> None:
-        if not history or w < 9:
+    def token_graph(self, y: int, x: int, w: int, h: int, history, layers=(), start: float | None = None) -> None:
+        """Per-minute tokens. `layers` [(color, per-minute values)] stack bottom-up to color the area by provider."""
+        cv = self.cv
+        if not history or w < 9 or h < 2:
             return
+        count = len(history)
         top = max(history)
-        if top:
-            legend = f"peak {fmt_tok(top)}/min"
-            avg = f"  avg {fmt_tok(sum(history) / len(history))}/min"
-            if len(legend + avg) <= w:
-                legend += avg
-            if len(legend) <= w and h >= 5:
-                self.cv.put(y, x, legend, R.AMBER)
-                y, h = y + 1, h - 1
-            # Preserve peaks when several minute buckets share a dot.
-            n = w * 2
-            count = len(history)
-            values = history if count <= n else [
-                max(history[i * count // n:(i + 1) * count // n]) for i in range(n)
-            ]
-            graph(self.cv, y, x, w, h - 1, values, top, "tok")
+        gutter = 6 if w >= 40 and h >= 4 else 0
+        pw = w - gutter
+        if not top:
+            msg = "No tokens in the last hour" if pw >= 28 else "No tokens"
+            cv.put(y + (h - 1) // 2, x + gutter + (pw - len(msg)) // 2, msg, R.DIM)
         else:
-            msg = "No tokens in the last hour" if w >= 28 else "No tokens"
-            self.cv.put(y + (h - 1) // 2, x + (w - len(msg)) // 2, msg, R.DIM)
-        R.time_axis(self.cv, y + h - 1, x, w, len(history))
+            n = pw * 2
+
+            def fit(series):  # peak-preserving when minutes outnumber dots; even widths otherwise
+                if count > n:
+                    return [max(series[i * count // n:(i + 1) * count // n]) for i in range(n)]
+                return [series[i * count // n] for i in range(n)]
+
+            values = fit(history)
+            gh = h - 1
+            graph(cv, y, x + gutter, pw, gh, values, top, "tok")
+            stacks = [fit(v) for _, v in layers]
+            if len(stacks) > 1:
+                # Color each cell by the provider occupying its vertical midpoint (shape stays exact).
+                for col in range(pw):
+                    cum, acc = [], 0.0
+                    for s in stacks:
+                        acc += (s[2 * col] + s[2 * col + 1]) / 2
+                        cum.append(acc)
+                    if not acc:
+                        continue
+                    for row in range(gh):
+                        yy, xx = y + gh - 1 - row, x + gutter + col
+                        if cv.ch[yy][xx] in (" ", ""):
+                            continue
+                        mid = (row + 0.5) / gh * top
+                        k = next((i for i, c in enumerate(cum) if c >= mid), len(cum) - 1)
+                        cv.st[yy][xx] = (layers[k][0], False, cv.st[yy][xx][2])
+            if gutter:
+                cv.put(y, x, rjust(fmt_tok(top), 5), R.DIM)
+                if gh >= 4:
+                    cv.put(y + (gh - 1) // 2, x, rjust(fmt_tok(top / 2), 5), R.DIM)
+                cv.put(y + gh - 1, x, rjust("0", 5), R.DIM)
+        # Clock-time axis on wall-clock minute buckets (last bucket is the current minute).
+        ay = y + h - 1
+        if start is None:
+            R.time_axis(cv, ay, x + gutter, pw, count)
+            return
+        cv.put(ay, x + gutter, " " * pw, R.DIM)
+        marks = 4 if pw >= 40 else 2 if pw >= 20 else 1
+        for i in range(marks):
+            minute = i * (count - 1) // marks
+            label = time.strftime("%H:%M", time.localtime(start + minute * 60))
+            col = minute * pw // count
+            cv.put(ay, x + gutter + col, label, R.DIM)
+        cv.put(ay, x + gutter + pw - 3, "now", R.MAIN)
 
     def burn_box(self, y: int, x: int, w: int, h: int, compact: bool = False) -> None:
         cv, u = self.cv, self.usage
@@ -1156,42 +1191,93 @@ class Painter:
             cv.put(y + 1, ix + 1, clip(u.reason or "waiting for Tokenwatch…", iw - 2), R.AMBER if u.status != "unavailable" else R.RED)
             return
         t = u.total
-        sw = min(36, max(26, iw * 2 // 5))
+        sw = min(40, max(30, iw * 2 // 5))
+        if iw - sw < 24:  # too narrow for both: the table alone is more informative
+            sw = iw
         gw = iw - sw - 1
-        self.token_graph(y + 1, ix, gw, ih, u.history)
-        sx = ix + gw + 1
-        for row in range(ih):
-            cv.put(y + 1 + row, sx - 1, "│", R.FAINT)
-        usd_hr = t.usd_hr
-        partial = t.m5.tokens and t.m5.unpriced_share > 0
-        rows = [
-            ("tok/min", fmt_tok(t.tpm), R.grad("tok", 0.8), True),
-            ("fresh/min", fmt_tok(t.fresh_tpm), R.MAIN, False),
-            ("$/hr", fmt_usd(usd_hr) + (" partial" if partial and usd_hr is not None else ""), R.AMBER if partial else R.GREEN, True),
-            ("1h", f"{fmt_tok(t.h1.tokens)}  {self._usd(t.h1)}", R.MAIN, False),
-            ("today", f"{fmt_tok(t.today.tokens)}  {self._usd(t.today)}", R.MAIN, False),
-            ("last", fmt_age(self.now - u.last_event) if u.last_event else "—", R.DIM, False),
+        if gw >= 9:
+            layers = [(BUCKET_COLOR[b], u.bucket_history.get(b, ())) for b in BUCKETS
+                      if any(u.bucket_history.get(b, ()))]
+            self.token_graph(y + 1, ix, gw, ih, u.history, layers if len(layers) > 1 else (), u.history_start)
+            for row in range(ih):
+                cv.put(y + 1 + row, ix + gw, "│", R.FAINT)
+            if len(layers) > 1 and gw >= 30:  # legend in the top border
+                lx = x + 18
+                for b in BUCKETS:
+                    if any(u.bucket_history.get(b, ())) and lx + len(b) + 3 < x + gw:
+                        cv.put(y, lx, f" ■{b} ", BUCKET_COLOR[b])
+                        lx += len(b) + 4
+        sx = ix + gw + 1 if gw >= 9 else ix
+        self.burn_table(y + 1, sx, sw, ih, compact)
+
+    def burn_table(self, y: int, x: int, w: int, h: int, compact: bool = False) -> None:
+        """Pace and spend side by side for 5 min / 1 hour / today, then provider shares and data health."""
+        cv, u = self.cv, self.usage
+        t = u.total
+        day_min = max(1.0, (self.now - u.day_start) / 60) if u.day_start else None
+        cw = max(7, (w - 10) // 3)
+        lw = w - 3 * cw
+
+        def cache(win):
+            return f"{1 - win.fresh / win.tokens:.0%}" if win.tokens else "—"
+
+        def per_hour(win, minutes):
+            if not win.any_priced or not minutes:
+                return "—"
+            return fmt_usd(win.known_usd * 60 / minutes) + ("*" if win.unpriced_share else "")
+
+        today_min = day_min or 0
+        rows = [  # (priority, label, [5m, 1h, today], color)
+            (0, "", ["5 min", "1 hour", "today"], R.DIM),
+            (0, "tok/min", [fmt_tok(t.m5.tokens / 5), fmt_tok(t.h1.tokens / 60),
+                            fmt_tok(t.today.tokens / today_min) if today_min else "—"], R.grad("tok", 0.85)),
+            (1, "$/hour", [per_hour(t.m5, 5), per_hour(t.h1, 60), per_hour(t.today, today_min)], R.GREEN),
+            (2, "spent", [self._usd(t.m5), self._usd(t.h1), self._usd(t.today)], R.MAIN),
+            (3, "tokens", [fmt_tok(t.m5.tokens), fmt_tok(t.h1.tokens), fmt_tok(t.today.tokens)], R.MAIN),
+            (4, "fresh/min", [fmt_tok(t.m5.fresh / 5), fmt_tok(t.h1.fresh / 60),
+                              fmt_tok(t.today.fresh / today_min) if today_min else "—"], R.MAIN),
+            (6, "cached", [cache(t.m5), cache(t.h1), cache(t.today)], R.DIM),
         ]
+        active = [b for b in BUCKETS if u.buckets.get(b) and u.buckets[b].today.tokens]
+        prov = [(5, b) for b in active] or [(5, None)]
+        last = fmt_age(self.now - u.last_event) if u.last_event else "—"
+        priced = f"{1 - t.today.unpriced_share:.0%} priced" if t.today.tokens else f"prices {u.prices}"
+        foot = f"last {last} · {priced}" + (f" · cursor {fmt_age(u.cursor_age)}" if u.cursor_age is not None else "")
+        items = [("row", r) for r in rows] + [("sep", None)] + [("prov", p) for p in prov] + [("foot", foot)]
+        prio = {"row": lambda r: r[0], "sep": lambda _: 5, "prov": lambda p: p[0], "foot": lambda _: 4}
         if compact:
-            rows = rows[:4]
-        for i, (k, v, col, bold) in enumerate(rows[:ih]):
-            cv.put(y + 1 + i, sx, k, R.DIM)
-            v = clip(v, sw - len(k) - 1)
-            cv.put(y + 1 + i, sx + sw - cells(v), v, col, bold)
-        line = y + 1 + len(rows)
-        for b in BUCKETS:
-            if line >= y + h - 1:
-                break
-            bb = u.buckets.get(b)
-            if bb is None:
-                continue
-            cv.put(line, sx, b, BUCKET_COLOR[b])
-            v = f"{fmt_tok(bb.tpm)}/m {fmt_usd(bb.usd_hr)}/h"
-            cv.put(line, sx + sw - cells(v), v, R.MAIN if bb.m5.tokens else R.DIM)
-            line += 1
-        if line < y + h - 1:
-            meta = f"prices {u.prices}" + (f" · cursor {fmt_age(u.cursor_age)}" if u.cursor_age is not None else "")
-            cv.put(line, sx, clip(meta, sw), _state_color("ready" if u.prices == "loaded" else "partial"))
+            h = min(h, 5)
+        keep = sorted(range(len(items)), key=lambda i: (prio[items[i][0]](items[i][1]), i))[:h]
+        yy = y
+        for i in sorted(keep):
+            kind, data = items[i]
+            if kind == "row":
+                _, label, vals, color = data
+                cv.put(yy, x, label, R.DIM)
+                for c, v in enumerate(vals):
+                    v = clip(v, cw - 1)
+                    head = label == ""
+                    cv.put(yy, x + lw + c * cw + cw - cells(v), v, R.DIM if head else color, not head and c == 0)
+            elif kind == "sep":
+                cv.put(yy, x, "─" * w, R.FAINT)
+                cv.put(yy, x + 1, " providers · today ", R.DIM)
+            elif kind == "prov":
+                b = data[1]
+                if b is None:
+                    cv.put(yy, x, "no usage today", R.DIM)
+                else:
+                    bb = u.buckets[b]
+                    share = bb.today.tokens / t.today.tokens if t.today.tokens else 0
+                    cv.put(yy, x, b, BUCKET_COLOR[b], True)
+                    tail = f"{fmt_tok(bb.tpm) + '/m':>8} {clip(self._usd(bb.today), 8):>8}"
+                    bw = max(0, w - 8 - 17 - 5)
+                    for k in range(bw):
+                        cv.put(yy, x + 7 + k, "■", BUCKET_COLOR[b] if k < round(share * bw) else R.FAINT)
+                    cv.put(yy, x + 7 + bw + 1, f"{share:3.0%}", R.DIM)
+                    cv.put(yy, x + w - cells(tail), tail, R.MAIN if bb.m5.tokens else R.DIM)
+            else:
+                cv.put(yy, x, clip(data, w), R.DIM)
+            yy += 1
 
     @staticmethod
     def _rate(win) -> str:

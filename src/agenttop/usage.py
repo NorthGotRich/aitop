@@ -181,6 +181,9 @@ class UsageSnapshot:
     total: Burn | None = None
     buckets: dict = field(default_factory=dict)  # bucket -> Burn
     history: tuple = ()  # per-minute total tokens, oldest first (HIST_MIN points)
+    fresh_history: tuple = ()  # same minutes, excluding cache reads
+    history_start: float = 0.0  # epoch of the first minute bucket
+    day_start: float = 0.0  # local midnight
     bucket_history: dict = field(default_factory=dict)
     sessions: tuple = ()
     models: tuple = ()
@@ -218,13 +221,16 @@ class UsageModel:
 
         total = burn(lambda r: True)
         buckets = {b: burn(lambda r, b=b: r.bucket == b) for b in BUCKETS}
+        # Wall-clock minutes: buckets stay put between ticks; the last one is the current, partial minute.
         hist = [0] * HIST_MIN
+        fresh_hist = [0] * HIST_MIN
         bhist = {b: [0] * HIST_MIN for b in BUCKETS}
-        start = now - HIST_MIN * 60
+        start = (now // 60) * 60 - (HIST_MIN - 1) * 60
         for r in h1:
             i = int((r.ts - start) // 60)
             if 0 <= i < HIST_MIN:
                 hist[i] += r.total
+                fresh_hist[i] += r.fresh
                 if r.bucket in bhist:
                     bhist[r.bucket][i] += r.total
         # Unidentified events count toward provider totals, not a fake session.
@@ -250,6 +256,7 @@ class UsageModel:
                          for (b, m), rs in groups.items()), key=lambda x: -x.today.tokens)
         return UsageSnapshot(
             status=extra.pop("status", "ready"), total=total, buckets=buckets, history=tuple(hist),
+            fresh_history=tuple(fresh_hist), history_start=start, day_start=midnight,
             bucket_history={b: tuple(v) for b, v in bhist.items()},
             sessions=tuple(sessions), models=tuple(models),
             last_event=self.ts[-1] if self.ts else None, **extra)
