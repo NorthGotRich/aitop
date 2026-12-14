@@ -2,7 +2,7 @@ import json
 import unittest
 import urllib.parse
 
-from agenttop.cloud import (BACKOFF_MAX, POLL, CloudMonitor, CloudSource, CursorProvider, GitHubProvider,
+from aitop.cloud import (BACKOFF_MAX, POLL, CloudMonitor, CloudSource, CursorProvider, GitHubProvider,
                             HTTPFailure, SourceStatus)
 
 SECRET = "sk-SECRET-TOKEN-123"
@@ -46,7 +46,7 @@ class CursorTest(unittest.TestCase):
         self.assertEqual(host, "api.cursor.com")
         self.assertIn("cursor=" + urllib.parse.quote("c/1 2", safe=""), path)
         self.assertEqual(headers["Authorization"], f"Bearer {SECRET}")
-        self.assertEqual(headers["User-Agent"], "agenttop")
+        self.assertEqual(headers["User-Agent"], "aitop")
 
     def test_repeated_cursor_truncates(self):
         http = FakeHTTP([(200, {"items": [], "nextCursor": "x"}), (200, {"items": [], "nextCursor": "x"})])
@@ -145,7 +145,7 @@ class SourceTest(unittest.TestCase):
 class MonitorTest(unittest.TestCase):
     def test_offline_and_missing_keys_make_no_requests(self):
         http = FakeHTTP([])
-        m = CloudMonitor(offline=True, environ={"AGENTTOP_CURSOR_API_KEY": SECRET}, get=http)
+        m = CloudMonitor(offline=True, environ={"AITOP_CURSOR_API_KEY": SECRET}, get=http)
         m.start()
         m.close()
         self.assertEqual([s.status for s in m.snapshot()], ["offline", "offline"])
@@ -156,8 +156,8 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(http.calls, [])
 
     def test_render_hides_prompts(self):
-        from agenttop.render import Canvas
-        from agenttop.ui import Painter, State
+        from aitop.render import Canvas
+        from aitop.ui import Painter, State
         from test_usage import fake_monitor
 
         mon = fake_monitor()

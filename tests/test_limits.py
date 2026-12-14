@@ -1,8 +1,8 @@
 import json
 import unittest
 
-from agenttop import limits as LM
-from agenttop.ui import State, _change, _interval_step
+from aitop import limits as LM
+from aitop.ui import State, _change, _interval_step
 
 NOW = 1_800_000_000.0
 
@@ -148,7 +148,7 @@ class OptionsTest(unittest.TestCase):
     def test_r_requests_refresh_of_every_connected_provider(self):
         from types import SimpleNamespace
 
-        from agenttop.ui import Monitor, handle_key
+        from aitop.ui import Monitor, handle_key
 
         st = State(accounts={"claude": "app", "codex": "token"})
         handle_key(st, "r")

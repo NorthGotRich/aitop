@@ -3,9 +3,9 @@ from datetime import datetime
 from types import SimpleNamespace
 
 from agenthealth import Record
-from agenttop import limits as LM, render as R
-from agenttop.ui import Painter, State
-from agenttop.usage import LimitRow, UsageModel
+from aitop import limits as LM, render as R
+from aitop.ui import Painter, State
+from aitop.usage import LimitRow, UsageModel
 from test_usage import fake_monitor, row
 
 NOW = datetime(2026, 6, 8, 12).timestamp()

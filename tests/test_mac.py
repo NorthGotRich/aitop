@@ -1,7 +1,7 @@
 import struct
 import unittest
 
-from agenttop.mac import STRUCT_SIZE, FanState, MacSensors, fourcc
+from aitop.mac import STRUCT_SIZE, FanState, MacSensors, fourcc
 
 
 class FakeSMC:
@@ -113,9 +113,9 @@ class FanPanelTest(unittest.TestCase):
     def test_every_fan_gets_its_own_row_and_unknown_limits_stay_unknown(self):
         from collections import deque
 
-        from agenttop.mac import SensorSnapshot, Temps
-        from agenttop.render import Canvas
-        from agenttop.ui import Painter, State
+        from aitop.mac import SensorSnapshot, Temps
+        from aitop.render import Canvas
+        from aitop.ui import Painter, State
         from test_usage import fake_monitor
 
         mon = fake_monitor()

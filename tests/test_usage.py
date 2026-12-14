@@ -8,9 +8,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from agenttop.journals import JournalIndexer
-from agenttop.system import History
-from agenttop.usage import Row, UsageModel, UsageService, UsageSnapshot, load_tokenwatch
+from aitop.journals import JournalIndexer
+from aitop.system import History
+from aitop.usage import Row, UsageModel, UsageService, UsageSnapshot, load_tokenwatch
 
 TW, TW_REASON = load_tokenwatch()
 NOW = datetime.now(timezone.utc)
@@ -195,7 +195,7 @@ class JournalTest(unittest.TestCase):
     def test_oversized_partial_skipped(self):
         p = self.claude / "p" / "big.jsonl"
         p.parent.mkdir(parents=True)
-        with mock.patch("agenttop.journals.MAX_PARTIAL", 100):
+        with mock.patch("aitop.journals.MAX_PARTIAL", 100):
             p.write_text('{"usage": "' + "x" * 300)
             ix = self.indexer()
             ix.reconcile()
@@ -222,7 +222,7 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(s.total.m5.tokens, 1000)
 
     def test_five_hour_block_boundaries_and_projection(self):
-        from agenttop.usage import current_block
+        from aitop.usage import current_block
 
         day = datetime(2026, 12, 12).astimezone()
         at = lambda h, m=0: (day + timedelta(hours=h, minutes=m)).timestamp()  # noqa: E731
@@ -238,7 +238,7 @@ class ModelTest(unittest.TestCase):
 
     @unittest.skipIf(TW is None, "Tokenwatch unavailable")
     def test_priced_example_and_partial(self):
-        from agenttop.usage import to_row
+        from aitop.usage import to_row
 
         prices = {"test-model": {"input": 2, "output": 10}}
         now = NOW.timestamp()
@@ -311,7 +311,7 @@ class ServiceTest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         env = {"CLAUDE_CONFIG_DIR": str(self.tmp / "claude"), "CODEX_HOME": str(self.tmp / "codex"),
-               "TOKENWATCH_OMP_HOME": str(self.tmp / "omp"), "AGENTTOP_ANTLER_SESSIONS": str(self.tmp / "antler"),
+               "TOKENWATCH_OMP_HOME": str(self.tmp / "omp"), "AITOP_ANTLER_SESSIONS": str(self.tmp / "antler"),
                "XDG_CACHE_HOME": str(self.tmp / "cache"), "XDG_CONFIG_HOME": str(self.tmp / "config")}
         p = mock.patch.dict(os.environ, env)
         p.start()

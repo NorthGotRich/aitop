@@ -1,5 +1,5 @@
 [project]
-name = "agenttop"
+name = "aitop"
 version = "0.1.0"
 description = "Terminal system, AI agent and token burn monitor for macOS"
 readme = "README.md"
@@ -12,7 +12,7 @@ dependencies = [
 ]
 
 [project.scripts]
-agenttop = "agenttop.cli:main"
+aitop = "aitop.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.9,<0.13"]

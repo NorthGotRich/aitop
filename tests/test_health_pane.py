@@ -1,8 +1,8 @@
 import unittest
 
 from agenthealth import Record
-from agenttop.render import Canvas
-from agenttop.ui import Painter, State
+from aitop.render import Canvas
+from aitop.ui import Painter, State
 from test_usage import fake_monitor
 
 
@@ -13,7 +13,7 @@ class HealthPaneTest(unittest.TestCase):
             Record(
                 "hidden-id", "claude", "conductor", "context break", "cache 91% → 14%"
             ),
-            Record("another-id", "codex", "agenttop", "steady", ""),
+            Record("another-id", "codex", "aitop", "steady", ""),
         )
         for width in (80, 120):
             cv = Canvas(width, 36)
@@ -23,7 +23,7 @@ class HealthPaneTest(unittest.TestCase):
             self.assertRegex(
                 screen, r"claude +conductor +context break +cache 91% → 14%"
             )
-            self.assertRegex(screen, r"codex +agenttop +steady")
+            self.assertRegex(screen, r"codex +aitop +steady")
             self.assertNotIn("hidden-id", screen)
 
     def test_inspector(self):
@@ -31,7 +31,7 @@ class HealthPaneTest(unittest.TestCase):
         from types import SimpleNamespace
         from agenthealth import Journal
         from agenthealth.model import Turn
-        from agenttop.ui import handle_key
+        from aitop.ui import handle_key
 
         mon = fake_monitor()
         rows = []

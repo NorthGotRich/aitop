@@ -2,8 +2,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from agenttop import config
-from agenttop.layout import MIN_H, MIN_W, PRESETS, plan
+from aitop import config
+from aitop.layout import MIN_H, MIN_W, PRESETS, plan
 
 
 def overlaps(a, b):
@@ -51,7 +51,7 @@ class LayoutTest(unittest.TestCase):
 
 class ThemeTest(unittest.TestCase):
     def test_every_theme_defines_valid_roles_and_ramps(self):
-        from agenttop import render as R
+        from aitop import render as R
 
         try:
             for name in R.THEMES:
@@ -71,7 +71,7 @@ class ThemeTest(unittest.TestCase):
 
 class ConfigTest(unittest.TestCase):
     def test_round_trip_and_type_checks(self):
-        from agenttop.ui import State
+        from aitop.ui import State
 
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "config.json"
@@ -91,7 +91,7 @@ class ConfigTest(unittest.TestCase):
     def test_accounts_persist_and_hand_edited_keys_survive(self):
         import json
 
-        from agenttop.ui import State
+        from aitop.ui import State
 
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "config.json"

@@ -1,14 +1,14 @@
-# agenttop
+# aitop
 
 A btop-style terminal monitor for macOS that puts system load, local and cloud AI agents, and live token
 burn/spend on one screen.
 
 ```
 uv sync --locked
-uv run agenttop              # interactive dashboard
-uv run agenttop --once       # one plain-text screen (default when not attached to a TTY)
-uv run agenttop --offline    # never contact cloud providers or limit endpoints
-uv run agenttop --tokenwatch /abs/path/tokenwatch.py
+uv run aitop              # interactive dashboard
+uv run aitop --once       # one plain-text screen (default when not attached to a TTY)
+uv run aitop --offline    # never contact cloud providers or limit endpoints
+uv run aitop --tokenwatch /abs/path/tokenwatch.py
 ```
 
 Keep the agenthealth checkout at `../agenthealth` for the local uv dependency. The Agents view (3) shows session health for Claude, Codex, OMP, and Cursor transcripts touched in the last five minutes. Cursor transcripts have no timestamps, so they do not appear in that window. Press **H** to inspect metrics, use ← and → to change sessions, ↑ and ↓ to scroll, and H or Escape to return.
@@ -35,7 +35,7 @@ Keys: `↑↓`/`j k` select, `Tab` switches the overview list, `s` CPU/RSS sort,
 
 Click the top-right `-` / `+` or press those keys to change the sampling interval: 50 ms steps below 0.5 s, down to 50 ms. Click the number or press `o` to type a value and press Enter. Faster refresh uses more CPU. Sensors sample every second.
 
-Press `m` for the menu, `o` for Options. Options has tabs (general, cpu, layout, agents, accounts); `Tab` or `1`–`5` change tab, `↑↓` select, `←→` change, `Esc` closes. Every change is saved to `~/.config/agenttop/config.json` (`$XDG_CONFIG_HOME` honored).
+Press `m` for the menu, `o` for Options. Options has tabs (general, cpu, layout, agents, accounts); `Tab` or `1`–`5` change tab, `↑↓` select, `←→` change, `Esc` closes. Every change is saved to `~/.config/aitop/config.json` (`$XDG_CONFIG_HOME` honored).
 
 - **Themes:** Preview with `←` / `→` under Options › general. Dark: Default, Nord, Gruvbox, Dracula, Tokyo Night, Catppuccin Mocha, One Dark, Solarized Dark, Everforest, Rosé Pine, Kanagawa, Matrix, GitHub Dark, Graphite, Slate and Monochrome. Light: Paper, Solarized Light, Catppuccin Latte and GitHub Light (always paint their background). Graph symbols: braille, block or tty.
 - **Layout:** `l` cycles balanced, processes, agents, stacked, lists, telemetry and studio. Every panel can be hidden in Options › layout; the rest reflow. `[` / `]` resize columns, `{` / `}` resize CPU, `0` resets.
@@ -56,7 +56,7 @@ Options › accounts connects providers so their plan limits refresh live (every
 | GitHub Copilot | `gh auth token` | GitHub token |
 | OpenRouter | — | API key |
 
-`←→` picks the source, `Enter` pastes a token (stored in the macOS Keychain, service `agenttop`), `d` forgets it, `r` refreshes now. Logins are never refreshed or rewritten; an expired one is reported. Claude, Codex, Cursor and Copilot use the internal endpoints their own apps call, which may change without notice. Failed reads keep the last numbers marked stale; rejected logins show an error.
+`←→` picks the source, `Enter` pastes a token (stored in the macOS Keychain, service `aitop`), `d` forgets it, `r` refreshes now. Logins are never refreshed or rewritten; an expired one is reported. Claude, Codex, Cursor and Copilot use the internal endpoints their own apps call, which may change without notice. Failed reads keep the last numbers marked stale; rejected logins show an error.
 
 Any other provider with a JSON usage endpoint can be added by hand to `config.json`:
 
@@ -81,8 +81,8 @@ Window values are dotted paths into the response (`used_pct`, or `used` + `limit
 
 Watched with native file events, consumed incrementally from the last byte offset:
 Claude Code (`$CLAUDE_CONFIG_DIR/projects` or `~/.claude/projects`), Codex (`$CODEX_HOME/sessions`), omp
-(`~/.omp/agent/sessions`) and Antler (`~/.antler/harness/agent/sessions`, override `AGENTTOP_ANTLER_SESSIONS`).
-Cursor usage is read from Tokenwatch's local cache and live file; agenttop never triggers a Cursor sync.
+(`~/.omp/agent/sessions`) and Antler (`~/.antler/harness/agent/sessions`, override `AITOP_ANTLER_SESSIONS`).
+Cursor usage is read from Tokenwatch's local cache and live file; aitop never triggers a Cursor sync.
 
 ## Cloud agents (opt-in)
 
@@ -90,8 +90,8 @@ Remote jobs without a local PID are listed when a dedicated read-only token is e
 
 | Variable | Source |
 |---|---|
-| `AGENTTOP_CURSOR_API_KEY` | Cursor Cloud Agents (`GET /v1/agents`) |
-| `AGENTTOP_GITHUB_TOKEN` | GitHub Copilot agent tasks; token needs *Agent tasks: read* |
+| `AITOP_CURSOR_API_KEY` | Cursor Cloud Agents (`GET /v1/agents`) |
+| `AITOP_GITHUB_TOKEN` | GitHub Copilot agent tasks; token needs *Agent tasks: read* |
 
 Only provider, ID, state and timestamps are kept. Polls every 30 s, backs off on errors, pauses on 401/403.
 Cloud agents never read existing CLI logins, keychains or browser cookies (only live plan limits do, when you opt in).

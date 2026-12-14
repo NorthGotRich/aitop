@@ -1,8 +1,8 @@
 import unittest
 from types import SimpleNamespace
 
-from agenttop.agents import AgentDetector, classify
-from agenttop.system import Proc, ProcTracker, counter_rates, sort_procs
+from aitop.agents import AgentDetector, classify
+from aitop.system import Proc, ProcTracker, counter_rates, sort_procs
 
 
 def row(pid, create, user, system=0.0, ppid=1, name="p", rss=100, status="running", uid=501):
@@ -53,7 +53,7 @@ class CpuUsageTest(unittest.TestCase):
     def test_host_usage_comes_from_moving_cores_and_stale_core_keeps_last_value(self):
         from collections import namedtuple
 
-        from agenttop.system import cpu_usage
+        from aitop.system import cpu_usage
         T = namedtuple("T", "user nice system idle")
         prev = [T(10, 0, 5, 85), T(20, 0, 0, 80)]
         cur = [T(16, 0, 7, 87), T(20, 0, 0, 80)]  # core 0: 8 of 10 ticks busy; core 1 counters did not move
