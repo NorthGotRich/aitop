@@ -31,6 +31,41 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(len({line.index("%") for line in rows}), 1)  # "used" column lines up
         self.assertEqual(len({line.rstrip("│ ").__len__() for line in rows}), 1)  # reset column lines up
 
+    def test_folded_agents_expand_with_enter_and_header_says_what_it_measures(self):
+        import curses
+
+        from aitop.agents import Agent
+        from aitop.ui import handle_key
+
+        mon = fake_monitor(UsageModel().snapshot(NOW))
+        mon.agents = [Agent("omp", "client", 1000 + i, NOW - 3600, "running", 1.0, float(20 - i), 1 << 20, 1 << 20,
+                            0, 0) for i in range(12)]
+        st = State(view="agents", focus="agents")
+        cv = R.Canvas(90, 16)
+        Painter(mon, st, cv, now=NOW).agents_box(0, 0, 90, 14)
+        self.assertIn("idle 5m · today 0 tok", cv.text())  # 5-minute token burn, not a row of zeros
+        self.assertIn(("fold", "agents"), st.rows["agents"])  # the summary line is selectable
+        shown = sum(1 for i in st.rows["agents"] if i[0] == "agent")
+        self.assertLess(shown, 12)
+        st.sel["agents"] = ("fold", "agents")
+        handle_key(st, curses.KEY_ENTER)
+        cv = R.Canvas(90, 16)
+        Painter(mon, st, cv, now=NOW).agents_box(0, 0, 90, 14)
+        self.assertEqual(sum(1 for i in st.rows["agents"] if i[0] == "agent"), 12)  # every client reachable
+        self.assertIn(("fold", "agents"), st.rows["agents"])  # now the "collapse agents" line
+        handle_key(st, 10)
+        self.assertNotIn("agents", st.expanded)
+
+    def test_tab_moves_overview_focus_between_lists(self):
+        from aitop.ui import handle_key
+
+        mon = fake_monitor(UsageModel().snapshot(NOW))
+        st = State(layout="balanced", hidden={"fans"})  # the fake monitor has no SMC fan history
+        for want in ("procs", "agents", "procs"):
+            Painter(mon, st, R.Canvas(150, 44), now=NOW).draw()
+            self.assertEqual(st.focus, want)
+            handle_key(st, "\t")
+
     def test_claude_session_and_weekly_survive_fuller_secondary_windows(self):
         mon = fake_monitor()
         for pct in (0, 31, 100):

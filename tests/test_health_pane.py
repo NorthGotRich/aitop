@@ -26,6 +26,21 @@ class HealthPaneTest(unittest.TestCase):
             self.assertRegex(screen, r"codex +aitop +steady")
             self.assertNotIn("hidden-id", screen)
 
+    def test_many_sessions_sort_urgent_first_and_fold_the_rest(self):
+        mon = fake_monitor()
+        mon.sensors.health = tuple(Record(f"s{i}", "claude", f"proj{i}", "steady", "") for i in range(12)) + (
+            Record("x", "codex", "late", "blocked", "plan limit 30s ago"),
+            Record("y", "claude", "loopy", "looping", "same tool call ×4"),
+        )
+        cv = Canvas(120, 10)
+        Painter(mon, State(), cv).health_box(0, 0, 120, 8)
+        lines = cv.text().splitlines()
+        self.assertIn("1 blocked · 1 looping · 12 steady", lines[0])
+        self.assertIn("blocked", lines[1])  # most urgent first, regardless of input order
+        self.assertIn("looping", lines[2])
+        self.assertIn("+9 more · 9 steady", lines[6])  # nothing silently cut off
+
+
     def test_inspector(self):
         import curses
         from types import SimpleNamespace

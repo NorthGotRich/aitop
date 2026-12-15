@@ -89,6 +89,9 @@ def fmt_dur(sec: float) -> str:
     return f"{m // 1440}d{m % 1440 // 60}h"
 
 
+# agenthealth statuses, most urgent first; "steady" and "idle" are not flagged.
+HEALTH_RANK = {"blocked": 0, "looping": 1, "context break": 2, "degrading": 3, "idle": 5, "steady": 6}
+HEALTH_MAX = 8  # overview rows for session health before the rest fold into a summary line
 SENSOR_SEC = 1.0  # one SMC + IOKit sample costs ~5 ms
 INTERVAL_MIN = 50
 HELP = [
@@ -193,6 +196,7 @@ class State:
     prompt_buf: str = ""
     notice: str = ""
     poll_request: str = ""  # provider name, or "*" for every connected provider
+    expanded: set = field(default_factory=set)  # Agents groups unfolded with Enter: "agents", "sessions"
     refresh_now: bool = False
 
 
@@ -606,6 +610,9 @@ class Painter:
         keys = [("m", "menu"), ("o", "options")]
         if st.view == "agents":
             keys.insert(0, ("H", "back" if st.inspecting else "health"))
+        sel = st.sel.get("agents")
+        if (st.focus == "agents" or st.view == "agents") and isinstance(sel, tuple) and sel[0] == "fold":
+            keys.insert(0, ("⏎", "collapse" if sel[1] in st.expanded else "expand"))
         if overview:
             keys.append(("l", "preset"))
             if st.layout not in ("stacked", "telemetry"):
@@ -655,11 +662,11 @@ class Painter:
             "health": lambda bx, by, bw, bh: self.health_box(by, bx, bw, bh),
         }
         groups = self._limit_groups()
-        fit = {"health": 2 + max(1, len(getattr(self.m.sensors, "health", ()))),
+        fit = {"health": 2 + max(1, min(HEALTH_MAX, len(getattr(self.m.sensors, "health", ())))),
                "limits": 3 + sum(1 + len(rows) for *_, rows, _ in groups) + max(0, len(groups) - 1)}
         placed = L.plan(st.layout, w, h, st.hidden, st.split, cpu_h, fit)
         shown = {b for b, *_ in placed}
-        lists = [b for b in ("proc", "agents") if b in shown]
+        lists = [f for b, f in (("proc", "procs"), ("agents", "agents")) if b in shown]  # panel → focus name
         if lists and st.focus not in lists:
             st.focus = lists[0]
         for box_name, bx, by, bw, bh in placed:
@@ -702,30 +709,47 @@ class Painter:
             self.agents_box(1, 0, w, h)
 
     def health_box(self, y: int, x: int, w: int, h: int) -> None:
-        """agenthealth records for recent Claude/Codex sessions: provider, project, status and cause."""
+        """agenthealth records, most urgent first. Built for many sessions: the header counts every status and,
+        when rows run out, the calmest sessions fold into one summary line instead of being cut off silently."""
         cv = self.cv
-        rows = getattr(self.m.sensors, "health", ())
-        flagged = sum(1 for r in rows if r.status != "steady")
-        count = f"{len(rows)} session" + ("s" if len(rows) != 1 else "")
-        summary = f"{flagged} flagged" if flagged else count
+        rows = sorted(getattr(self.m.sensors, "health", ()),
+                      key=lambda r: (HEALTH_RANK.get(r.status, 4), r.provider, r.project))
+        counts: dict[str, int] = {}
+        for r in rows:
+            counts[r.status] = counts.get(r.status, 0) + 1
+        flagged = sum(n for s, n in counts.items() if HEALTH_RANK.get(s, 4) < 5)
+        order = sorted(counts, key=lambda s: HEALTH_RANK.get(s, 4))
+        summary = " · ".join(f"{counts[s]} {s}" for s in order) or "0 sessions"
         right = f"{summary} · H inspect"
-        if len(right) > w - 23:
-            right = "H inspect" if w >= 32 else "H"
+        if cells(right) > w - 23:
+            right = f"{flagged} flagged · {len(rows)} total" if flagged else f"{len(rows)} sessions"
+            if cells(right) > w - 23:
+                right = "H" if w < 32 else "H inspect"
         box(cv, y, x, w, h, "Session health", right=right, title_color=R.AMBER if flagged else R.GREEN)
         if not rows:
             cv.put(y + 1, x + 2, "No requests in 5 min", R.DIM)
             return
+        room = h - 2
+        shown = rows if len(rows) <= room else rows[: max(0, room - 1)]
         pw = min(24, w // 5, w - 26)
-        for yy, row in enumerate(rows[: h - 2], y + 1):
-            color = R.GREEN if row.status == "steady" else R.AMBER
+        for yy, row in enumerate(shown, y + 1):
+            rank = HEALTH_RANK.get(row.status, 4)
+            color = R.RED if rank == 0 else R.AMBER if rank < 5 else R.DIM if row.status == "idle" else R.GREEN
             cv.put(yy, x + 2, clip(row.provider, 6), R.PROVIDERS.get(row.provider, R.MAIN), True)
             xx = x + 9
             if pw >= 5:
                 cv.put(yy, xx, clip(sanitize(row.project), pw), R.MAIN)
                 xx += pw + 2
-            cv.put(yy, xx, clip(row.status, 13), color, row.status != "steady")
+            cv.put(yy, xx, clip(row.status, 13), color, rank < 5)
             if xx + 15 <= x + w - 7:
                 cv.put(yy, xx + 15, clip(sanitize(row.cause), x + w - 2 - xx - 15), R.DIM)
+        rest = rows[len(shown):]
+        if rest:
+            left: dict[str, int] = {}
+            for r in rest:
+                left[r.status] = left.get(r.status, 0) + 1
+            txt = f"+{len(rest)} more · " + " · ".join(f"{n} {s}" for s, n in left.items()) + " · H inspect"
+            cv.put(y + 1 + len(shown), x + 2, clip(txt, w - 4), R.DIM)
 
     def detail_box(self, y: int, x: int, w: int, h: int) -> None:
         """Selected agent's process tree, or metadata of the selected session/job."""
@@ -1921,8 +1945,15 @@ class Painter:
     def agents_box(self, y: int, x: int, w: int, h: int) -> None:
         cv, st = self.cv, self.s
         u = self.usage
+        # Header: metered token burn over the last 5 minutes across every provider (not agent uptime, not
+        # per-process). Idle shows today's totals instead of a row of zeros.
         if u.total and u.status == "ready":
-            pace = f"{fmt_tok(u.total.tpm)}/min {self._rate(u.total.m5)}/h"
+            t = u.total
+            if t.m5.tokens:
+                pace = f"burn {fmt_tok(t.tpm)} tok/min" + (f" · {self._rate(t.m5)}/h" if t.m5.any_priced else "")
+            else:
+                pace = f"idle 5m · today {fmt_tok(t.today.tokens)} tok" + \
+                    (f" · {self._usd(t.today)}" if t.today.any_priced else "")
         else:
             pace = self._usage_tag()[0]
         box(cv, y, x, w, h, "Agents", "3", right=pace, color=R.CYAN if st.focus == "agents" else R.BORDER)
@@ -1939,14 +1970,18 @@ class Painter:
             sessions.sort(key=lambda s: (s.today.any_priced, s.today.known_usd), reverse=True)
         quiet_cloud = [s for s in self.cloud if s.status not in ("live", "stale") and not s.jobs]
         full = (4 + len(agents) + 1 + len(self.cloud) + sum(len(s.jobs) for s in self.cloud) + 2 + len(sessions))
-        # Unfocused and short on rows: fold services, unconfigured cloud sources and sessions idle for an hour
-        # into one summary line each so all three groups stay on screen. Focus (Tab) shows everything.
-        tight = full > h - 2 and st.focus != "agents"
-        idle = [s for s in sessions if not s.h1.tokens] if tight else []
+        # Short on rows: fold quiet agents/services and sessions idle for an hour into one selectable summary
+        # line each, so local, cloud and metered all stay on screen. Enter on a summary line expands that group
+        # in place (the panel then scrolls); Enter again collapses it.
+        tight = full > h - 2
+        fold_agents = tight and "agents" not in st.expanded
+        fold_sessions = tight and "sessions" not in st.expanded
+        idle = [s for s in sessions if not s.h1.tokens] if fold_sessions else []
         hidden_clients = []
         n_clients, n_today = len(clients), len(sessions)
-        if tight:
+        if fold_sessions:
             sessions = [s for s in sessions if s.h1.tokens]
+        if tight:
             # Share the rows: headers (local, columns, cloud, metered, columns) + summary lines, then clients
             # (busiest first) and active sessions split what is left so neither group disappears.
             jobs = sum(len(s.jobs) for s in self.cloud)
@@ -1959,7 +1994,7 @@ class Painter:
             if services or len(clients) > client_room:
                 client_room -= 1  # the "+N more" summary line
             cap = max(0, client_room)
-            if cap < len(clients):
+            if fold_agents and cap < len(clients):
                 ranked = sorted(clients, key=lambda a: -(a.tree_cpu or 0))
                 keep = {id(a) for a in ranked[:cap]}
                 hidden_clients = [a for a in clients if id(a) not in keep]
@@ -2047,14 +2082,21 @@ class Painter:
         no_heads = tight and h - 2 < 9
         if not no_heads:
             lines.append((None, colhead))
-        for a in clients + (services if not tight else []):
+        for a in clients + (services if not fold_agents else []):
             lines.append((("agent", a.pid, a.create), agent_row(a)))
-        if hidden_clients or (tight and services):
-            folded = hidden_clients + (services if tight else [])
+
+        def fold_line(text):
+            return lambda yy: (cv.put(yy, ix, "▸ " if cv.unicode else "> ", R.HOTKEY, True),
+                               cv.put(yy, ix + 2, clip(text, iw - 2), R.DIM))
+
+        if hidden_clients or (fold_agents and services):
+            folded = hidden_clients + (services if fold_agents else [])
             cpu = sum(a.tree_cpu or 0 for a in folded)
             names = ", ".join(sorted({a.tool for a in folded}))
             more = f"{'+' if clients else ''}{len(folded)} {'more' if clients else 'agents'} · {cpu:.0f}% tree · {names}"
-            lines.append((None, lambda yy, t=more: cv.put(yy, ix, clip(t, iw), R.DIM)))
+            lines.append((("fold", "agents"), fold_line(more)))
+        elif tight and "agents" in st.expanded:
+            lines.append((("fold", "agents"), fold_line("collapse agents")))
         if not agents:
             lines.append((None, lambda yy: cv.put(yy, ix + 1, "no local agent processes" + (" match" if st.filter else ""), R.DIM)))
         # cloud
@@ -2147,7 +2189,9 @@ class Painter:
                 spent = sum(s.today.known_usd for s in idle)
                 txt = f"+{len(idle)} earlier today · {fmt_tok(sum(s.today.tokens for s in idle))} tok"
                 txt += f" · {fmt_usd(spent)}" if spent else ""
-                lines.append((None, lambda yy, t=txt: cv.put(yy, ix, clip(t + " · Tab shows all", iw), R.DIM)))
+                lines.append((("fold", "sessions"), fold_line(txt)))
+            elif tight and "sessions" in st.expanded:
+                lines.append((("fold", "sessions"), fold_line("collapse sessions")))
         if st.metered_first:
             lines = lines[local_end:] + lines[:local_end]
         visible = h - 2
@@ -2169,6 +2213,8 @@ class Painter:
             d(yy)
             if ident is not None and ident == sel_id and st.focus == "agents":
                 cv.fill_bg(yy, ix, iw, R.SELECT_BG)
+            if ident is not None and ident[0] == "fold":
+                st.hits.append((yy, ix, ix + iw, ("fold", ident[1])))
         if len(lines) > visible:
             more = f"{off + 1}-{min(len(lines), off + visible)}/{len(lines)}"
             cv.put(y + h - 1, x + w - 2 - cells(more), more, R.DIM)
@@ -2441,7 +2487,10 @@ def _click(st: State, x: int, y: int) -> bool:
         if kind == "action":
             st.menu = ""
             return handle_key(st, value)
-        if kind == "tab":
+        if kind == "fold":  # click on an Agents summary line: expand/collapse that group
+            st.expanded ^= {value}
+            st.focus, st.sel["agents"] = "agents", ("fold", value)
+        elif kind == "tab":
             st.opt_cat, st.menu_row, st.opt_off = value, 0, 0
         elif kind == "fan":
             st.fan_index = value
@@ -2546,6 +2595,9 @@ def handle_key(state: State, key: int | str) -> bool:
         state.filter = ""
     elif ch == "\t" and state.view == "overview":
         state.focus = "agents" if state.focus == "procs" else "procs"
+    elif key in (10, 13, curses.KEY_ENTER, " ") and isinstance(state.sel.get("agents"), tuple) \
+            and state.sel["agents"][0] == "fold" and (state.focus == "agents" or state.view == "agents"):
+        state.expanded ^= {state.sel["agents"][1]}
     else:
         step = {curses.KEY_DOWN: 1, "j": 1, curses.KEY_UP: -1, "k": -1, curses.KEY_NPAGE: 10,
                 curses.KEY_PPAGE: -10, "g": -10**9, "G": 10**9}.get(key if isinstance(key, int) and key > 255 else ch)
