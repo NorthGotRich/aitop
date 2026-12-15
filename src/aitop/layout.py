@@ -83,11 +83,12 @@ def _weights(children, split: int) -> list:
     return out
 
 
-def _place(node, x, y, w, h, split, cpu_h, out):
+def _place(node, x, y, w, h, split, cpu_h, out, fit=None):
     kind, _, body = node
     if kind == "box":
         out.append((body, x, y, w, h))
         return
+    fit = fit or {}
     along_h = kind == "col"
     total = h if along_h else w
     fixed = [cpu_h if c[1] == "cpu" else None for c in body]
@@ -109,17 +110,31 @@ def _place(node, x, y, w, h, split, cpu_h, out):
                 break
             sizes[donor] -= 1
             sizes[i] += 1
+    if along_h:  # panels with little to show (health, limits) shrink to their content; neighbours get the rows
+        capped = {i for i in flex if body[i][0] == "box" and body[i][2] in fit}
+        takers = [i for i in flex if i not in capped]
+        lists = [i for i in takers if body[i][0] == "box" and body[i][2] in ("agents", "proc")]
+        takers = lists or takers  # freed rows go to the scrolling lists, which always have more to show
+        spare = 0
+        for i in capped:
+            want = max(mins[i], fit[body[i][2]])
+            if sizes[i] > want and takers:
+                spare += sizes[i] - want
+                sizes[i] = want
+        for n in range(spare):
+            sizes[takers[n % len(takers)]] += 1
     pos = y if along_h else x
     for child, size in zip(body, sizes):
         if along_h:
-            _place(child, x, pos, w, size, split, cpu_h, out)
+            _place(child, x, pos, w, size, split, cpu_h, out, fit)
         else:
-            _place(child, pos, y, size, h, split, cpu_h, out)
+            _place(child, pos, y, size, h, split, cpu_h, out, fit)
         pos += size
 
 
-def plan(preset: str, w: int, h: int, hidden: set[str], split: int = 50, cpu_h: int = 10):
-    """[(box, x, y, w, h)] for the preset, dropping hidden panels and then whatever does not fit."""
+def plan(preset: str, w: int, h: int, hidden: set[str], split: int = 50, cpu_h: int = 10, fit=None):
+    """[(box, x, y, w, h)] for the preset, dropping hidden panels and then whatever does not fit. `fit` caps a
+    panel's height at the rows its content needs; the rows it does not need go to its column neighbours."""
     keep = set(BOXES) - set(hidden)
     tree = PRESETS.get(preset, PRESETS["balanced"])
     while keep:
@@ -131,7 +146,7 @@ def plan(preset: str, w: int, h: int, hidden: set[str], split: int = 50, cpu_h: 
         cpu = min(cpu_h, h - others) if has_cpu else 0
         if (not has_cpu or cpu >= MIN_H["cpu"]) and others + cpu <= h and _min(node, "w") <= w:
             out: list = []
-            _place(node, 0, 0, w, h, split, cpu, out)
+            _place(node, 0, 0, w, h, split, cpu, out, fit)
             return out
         keep.discard(next(b for b in DROP_ORDER if b in keep))
     return []

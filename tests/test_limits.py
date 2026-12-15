@@ -128,6 +128,17 @@ class ServiceTest(unittest.TestCase):
         svc.nudge("openrouter")
         self.assertEqual(slot.next_at, NOW + LM.MIN_GAP)
 
+    def test_claude_is_never_polled_faster_than_once_a_minute(self):
+        get, _ = responder({"api.anthropic.com/api/oauth/usage": (200, {"five_hour": {"utilization": 10}})})
+        svc = LM.LimitsService(providers=[LM.Claude()], get=get, clock=lambda: NOW, keychain=lambda name: "tok")
+        svc.configure({"claude": "token"}, 5)
+        slot = svc.slots["claude"]
+        svc.step(slot)
+        self.assertEqual(slot.next_at, NOW + 60)
+        slot.next_at = NOW + 300
+        svc.nudge("claude")
+        self.assertEqual(slot.next_at, NOW + 60)
+
 
 class OptionsTest(unittest.TestCase):
     def test_account_modes_cycle_and_refresh_steps(self):

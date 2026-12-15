@@ -51,7 +51,8 @@ OPTION_HELP = {
     "graph_symbol": "braille: 2x4 dots per cell, the most detail. block: solid half-block bars. "
                     "tty: plain ASCII levels for fonts without these symbols.",
     "limits_refresh": "How often connected providers are asked for live plan limits, 5 to 300 s. New local usage "
-                      "for a provider also triggers a re-read (at most every 5 s). Errors back off automatically.",
+                      "for a provider also triggers a re-read (at most every 5 s; Claude at most once a minute, its "
+                      "endpoint rate-limits faster polling). Errors back off automatically.",
     "interval_ms": "System and process sampling interval, 50 to 10000 ms. Type digits then Enter, or use "
                    "the arrows. Lower values update faster and cost more CPU. Sensors (1 s), journals and "
                    "cloud polling run independently.",
@@ -653,7 +654,10 @@ class Painter:
             "limits": lambda bx, by, bw, bh: self.limits_panel(by, bx, bw, bh),
             "health": lambda bx, by, bw, bh: self.health_box(by, bx, bw, bh),
         }
-        placed = L.plan(st.layout, w, h, st.hidden, st.split, cpu_h)
+        groups = self._limit_groups()
+        fit = {"health": 2 + max(1, len(getattr(self.m.sensors, "health", ()))),
+               "limits": 3 + sum(1 + len(rows) for *_, rows, _ in groups) + max(0, len(groups) - 1)}
+        placed = L.plan(st.layout, w, h, st.hidden, st.split, cpu_h, fit)
         shown = {b for b, *_ in placed}
         lists = [b for b in ("proc", "agents") if b in shown]
         if lists and st.focus not in lists:
@@ -1002,40 +1006,56 @@ class Painter:
         if need > end - yy:  # one line per provider: windows inline
             return self._draw_limits_inline(groups, yy, ix, iw, end)
         cv = self.cv
-        label_w = min(16, max(8, iw // 4))
-        tail_w = 15
-        for name, head, color, rows, notes in groups:
+        # Fixed columns: label │ bar │ used │ at reset │ resets in. The bar is capped so the numbers sit next
+        # to it, and provider status lines up with the last column instead of the far panel edge.
+        labels = [lab if cells(lab) <= 12 else _short_window(lab) for *_, rows, _ in groups for lab, *_ in rows]
+        lab_w = min(12, max([cells(lab) for lab in labels] + [5]))
+        num_w = 4 + 2 + 5 + 2 + 6  # "100%", "→106%", "5d10h"
+        bar_w = min(30, iw - 2 - lab_w - 1 - 1 - num_w)
+        if bar_w < 4:
+            bar_w = 0
+        width = min(iw, 2 + lab_w + 1 + (bar_w + 1 if bar_w else 0) + num_w)
+        px = ix + 2 + lab_w + 1 + (bar_w + 1 if bar_w else 0)  # "used" column
+        spare = end - yy - need
+        if spare >= 1:  # column legend
+            cv.put(yy, px, "used", R.DIM)
+            cv.put(yy, px + 6, rjust("proj", 5), R.DIM)  # linear projection of % used at reset
+            cv.put(yy, px + 13, rjust("resets", 6), R.DIM)
+            yy, spare = yy + 1, spare - 1
+        gap = spare >= len(groups) - 1
+        for g, (name, head, color, rows, notes) in enumerate(groups):
             if yy >= end:
                 break
+            if g and gap:
+                yy += 1
             label = self._provider_label(name)
             cv.put(yy, ix, label, R.PROVIDERS.get(name, R.TITLE), True)
             extra = " · ".join(notes)
-            right = head + (f" · {extra}" if extra and cells(head) + cells(extra) + cells(label) + 5 < iw else "")
-            cv.put(yy, ix + iw - min(cells(right), iw - cells(label) - 1), clip(right, iw - cells(label) - 1), color)
+            right = head + (f" · {extra}" if extra and cells(head) + cells(extra) + cells(label) + 3 <= width else "")
+            right = clip(right, iw - cells(label) - 1)
+            edge = ix + max(width, cells(label) + 1 + cells(right))
+            cv.put(yy, min(ix + iw, edge) - cells(right), right, color)
             yy += 1
-            bar_w = iw - 2 - label_w - 5 - tail_w
             for lab, pct, resets, proj, detail in rows:
                 if yy >= end:
                     break
-                if cells(lab) >= label_w:
+                if cells(lab) > lab_w:
                     lab = _short_window(lab)
-                cv.put(yy, ix + 2, clip(lab, label_w - 1), R.MAIN)
-                bx = ix + 2 + label_w
+                cv.put(yy, ix + 2, clip(lab, lab_w), R.MAIN)
                 if pct is None:
-                    cv.put(yy, bx, clip(detail or "reset since last reading", iw - 2 - label_w), R.DIM)
+                    cv.put(yy, ix + 3 + lab_w, clip(detail or "reset since last reading", iw - 3 - lab_w), R.DIM)
                     yy += 1
                     continue
-                if bar_w >= 4:
-                    meter(cv, yy, bx, bar_w, min(1.0, pct / 100), "temp")
-                    bx += bar_w + 1
-                cv.put(yy, bx, f"{pct:3.0f}%", R.grad("temp", min(1.0, pct / 100)), True)
-                room = ix + iw - bx - 5
-                tail = fmt_dur(resets - self.now) if resets else ""
-                projection = f"→{proj:.0f}% " if proj is not None else ""
-                if len(projection + tail) <= room:
-                    tail = projection + tail
-                tail = clip(tail or detail, room)
-                cv.put(yy, ix + iw - cells(tail), tail, R.RED if (proj or 0) >= 100 else R.DIM)
+                frac = min(1.0, pct / 100)
+                if bar_w:
+                    meter(cv, yy, ix + 3 + lab_w, bar_w, frac, "temp")
+                cv.put(yy, px, f"{pct:3.0f}%", R.grad("temp", frac), True)
+                if proj is not None:
+                    cv.put(yy, px + 6, rjust(f"→{proj:.0f}%", 5), R.RED if proj >= 100 else R.DIM, proj >= 100)
+                if resets:
+                    cv.put(yy, px + 13, rjust(fmt_dur(resets - self.now), 6), R.DIM)
+                elif detail and proj is None:
+                    cv.put(yy, px + 6, clip(detail, ix + iw - px - 6), R.DIM)
                 yy += 1
         return yy
 
@@ -1075,8 +1095,8 @@ class Painter:
                     meter(cv, yy, xx, 4, frac, "temp")
                     xx += 4
                 xx += cv.put(yy, xx, fmt_pct(pct), R.grad("temp", frac) if pct is not None else R.DIM, True) + 1
-            if not fit:
-                cv.put(yy, xx, clip(head, ix + iw - xx), color)
+            if not fit or color == R.RED:  # no numbers, or a failed live read: say why
+                cv.put(yy, xx, clip(head.split(" · ")[0], ix + iw - xx), color)
             elif head.startswith("local") and xx + 5 <= ix + iw:
                 cv.put(yy, xx, "local", R.DIM)
             yy += 1
@@ -1956,6 +1976,27 @@ class Painter:
             return d
 
         lines.append((None, header("local", R.CYAN, f"{n_clients} clients · {len(services)} services · {tree_cpu:.0f}% tree")))
+        # What each agent is running right now: its busiest child processes by name (no argv, no cwd).
+        kids_of: dict[int, list] = {}
+        if self.sys is not None:
+            root_of = self.m.detector.root_of
+            for p in self.sys.procs:
+                r = root_of.get(p.pid)
+                if r is not None and r != p.pid:
+                    kids_of.setdefault(r, []).append(p)
+
+        def doing(a) -> tuple[str, int]:
+            kids = sorted(kids_of.get(a.pid, ()), key=lambda p: (-(p.cpu or 0), p.pid))
+            if kids:
+                names: list[str] = []
+                for p in kids:
+                    n = sanitize(p.name)
+                    if n not in names:
+                        names.append(n)
+                busy = (kids[0].cpu or 0) >= 1
+                return f"{len(kids)}: " + ", ".join(names[:3]) + ("…" if len(names) > 3 else ""), \
+                    R.MAIN if busy else R.DIM
+            return ("" if a.state == "running" else a.state), R.DIM
         tool_w = 14 if iw >= 60 else 11
         show_spark = iw >= 58
         show_rss = iw >= 52
@@ -1984,10 +2025,8 @@ class Painter:
                 if show_rss:
                     cv.put(yy, xx, rjust(fmt_mem(a.tree_rss), 6), R.CYAN)
                     xx += 7
-                extra = a.state
-                if a.children:
-                    extra += f" +{a.children}"
-                cv.put(yy, xx, clip(extra, ix + iw - xx), R.DIM)
+                text, color = doing(a)
+                cv.put(yy, xx, clip(text, ix + iw - xx), color)
             return d
 
         def colhead(yy):
@@ -2004,7 +2043,7 @@ class Painter:
             if show_rss:
                 cv.put(yy, xx, rjust("RSS", 6), R.TITLE, True)
                 xx += 7
-            cv.put(yy, xx, "state", R.TITLE, True, ix + iw - xx)
+            cv.put(yy, xx, "children", R.TITLE, True, ix + iw - xx)
         no_heads = tight and h - 2 < 9
         if not no_heads:
             lines.append((None, colhead))
@@ -2019,13 +2058,17 @@ class Painter:
         if not agents:
             lines.append((None, lambda yy: cv.put(yy, ix + 1, "no local agent processes" + (" match" if st.filter else ""), R.DIM)))
         # cloud
+        # Sources with nothing to show collapse into the header, grouped by status ("cursor, github not configured").
         live_jobs = sum(len(s.jobs) for s in self.cloud if s.status == "live")
-        right = f"{live_jobs} remote jobs"
-        if tight and quiet_cloud:
-            right += " · " + ", ".join(f"{s.provider} {s.status}" for s in quiet_cloud)
+        by_status: dict[str, list] = {}
+        for s in quiet_cloud:
+            by_status.setdefault(s.status, []).append(s.provider)
+        quiet = " · ".join(f"{', '.join(p)} {status}" for status, p in by_status.items())
+        right = (f"{live_jobs} remote jobs" if len(quiet_cloud) < len(self.cloud) else "") + \
+            (" · " if quiet and len(quiet_cloud) < len(self.cloud) else "") + quiet
         lines.append((None, header("cloud", R.CYAN, right)))
         for src in self.cloud:
-            if tight and src in quiet_cloud:
+            if src in quiet_cloud:
                 continue
             def src_line(yy, src=src):
                 cv.put(yy, ix, ljust(src.provider, 8), R.MAIN, True)
@@ -2055,17 +2098,17 @@ class Painter:
         # Metering is journal evidence, never inferred from process names.
         local_end = len(lines)
         active = sum(1 for s in sessions if s.m5.tokens)
-        lines.append((None, header("metered", R.AMBER,
-                                   f"{active} active · {n_today} today · token value, * partial")))
+        lines.append((None, header("metered", R.AMBER, f"{active} active · {n_today} today · * partly unpriced")))
         if u.status == "unavailable":
             lines.append((None, lambda yy: cv.put(yy, ix + 1, clip(u.reason, iw - 2), R.RED)))
         elif not sessions and not idle:
             msg = "indexing journals…" if u.status == "indexing" else "no matching sessions today"
             lines.append((None, lambda yy: cv.put(yy, ix + 1, msg, R.DIM, maxw=iw - 2)))
         else:
+            # 5-minute pace, then today's totals; the 1-hour window is in the detail view (3), not repeated here.
             cols = [("source", 7), ("key", 6), ("tok/min", 8), ("$/hr", 9)]
-            for name, width, min_w in (("today $", 9, 45), ("age", 5, 51), ("1h $", 9, 61), ("fresh/min", 9, 71),
-                                       ("today tok", 9, 81), ("1h tok", 8, 91)):
+            for name, width, min_w in (("today $", 9, 45), ("age", 5, 51), ("today tok", 9, 61), ("cache", 5, 71),
+                                       ("reqs", 5, 81)):
                 if iw >= min_w:
                     cols.append((name, width))
             remain = iw - sum(width + 1 for _, width in cols)
@@ -2079,6 +2122,8 @@ class Painter:
                     "$/hr": self._rate(s.m5), "1h $": self._usd(s.h1), "age": fmt_age(self.now - s.last),
                     "1h tok": fmt_tok(s.h1.tokens), "fresh/min": fmt_tok(s.m5.fresh / 5), "model": sanitize(s.model),
                     "today $": self._usd(s.today), "today tok": fmt_tok(s.today.tokens),
+                    "cache": f"{1 - s.today.fresh / s.today.tokens:.0%}" if s.today.tokens else "—",
+                    "reqs": str(s.today.events),
                 }
                 quiet = s is not None and not s.h1.tokens
                 for name, width in cols:

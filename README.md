@@ -46,7 +46,7 @@ Press `m` for the menu, `o` for Options. Options has tabs (general, cpu, layout,
 
 Claude's `5h` session and `7d` weekly windows appear together under **Limits** or on `4` for usage. These are provider percentages, not the local five-hour spend block. `—` means no current reading, not 0%. If the overview is cramped, use `4` to see plan limits.
 
-Options › accounts connects providers so their plan limits refresh live (every 5–300 s, default 15 s, plus a re-read whenever local logs show new usage for that provider, at most every 5 s):
+Options › accounts connects providers so their plan limits refresh live (every 5–300 s, default 15 s, plus a re-read whenever local logs show new usage for that provider, at most every 5 s; Claude at most once a minute because its endpoint rate-limits faster polling):
 
 | Provider | App login (reused, read-only) | Or paste |
 |---|---|---|

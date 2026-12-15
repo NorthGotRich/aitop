@@ -12,6 +12,25 @@ NOW = datetime(2026, 6, 8, 12).timestamp()
 
 
 class DashboardTest(unittest.TestCase):
+    def test_limit_numbers_share_columns_across_providers(self):
+        import re
+
+        now = NOW
+        mon = fake_monitor()
+        W = LM.Window
+        rd = {"claude": LM.Reading("claude", "live", (W("5-hour", 35, now + 11220, 18000), W("7-day", 15, now + 5 * 86400, 604800)),
+                                   fetched_at=now, mode="app"),
+              "cursor": LM.Reading("cursor", "live", (W("cycle Auto", 61, now + 4 * 86400, 30 * 86400),),
+                                   fetched_at=now, mode="app")}
+        mon.limits.snapshot = lambda: rd
+        st = State(providers=[("claude", "Claude", True), ("cursor", "Cursor", True)])
+        cv = R.Canvas(100, 14)
+        Painter(mon, st, cv, now=now).limits_panel(0, 0, 100, 12)
+        rows = [line for line in cv.text().splitlines() if re.search(r"\d+%", line)]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(len({line.index("%") for line in rows}), 1)  # "used" column lines up
+        self.assertEqual(len({line.rstrip("│ ").__len__() for line in rows}), 1)  # reset column lines up
+
     def test_claude_session_and_weekly_survive_fuller_secondary_windows(self):
         mon = fake_monitor()
         for pct in (0, 31, 100):

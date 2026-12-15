@@ -148,6 +148,7 @@ class Provider:
     name = ""
     label = ""
     app_hint = ""  # where an existing login is read from; "" when there is none to reuse
+    min_gap = MIN_GAP  # seconds between requests, however often the poller is nudged
     token_hint = ""  # what to paste
     endpoint = ""
 
@@ -161,6 +162,7 @@ class Provider:
 
 class Claude(Provider):
     name, label = "claude", "Claude"
+    min_gap = 60.0  # api.anthropic.com/api/oauth/usage answers 429 when polled every few seconds
     app_hint = "Claude Code login (Keychain item \"Claude Code-credentials\")"
     token_hint = "Claude OAuth access token (sk-ant-oat…)"
     endpoint = "https://api.anthropic.com/api/oauth/usage"
@@ -477,7 +479,7 @@ class LimitsService:
         with self.cv:
             slot = self.slots.get(name)
             if slot and slot.mode != "off" and not slot.fails:
-                slot.next_at = min(slot.next_at, slot.last_try + MIN_GAP)
+                slot.next_at = min(slot.next_at, slot.last_try + slot.provider.min_gap)
                 self.cv.notify_all()
 
     def poll_now(self, name: str) -> None:
@@ -529,7 +531,7 @@ class LimitsService:
         reading = Reading(p.name, "live", windows, plan, notes, now, mode=slot.mode)
         slot.reading = slot.last_good = reading
         slot.fails = 0
-        slot.next_at = now + self.refresh
+        slot.next_at = now + max(self.refresh, p.min_gap)
 
     def _fail(self, slot: _Slot, now: float, msg: str, auth: bool = False, retry: float | None = None) -> None:
         slot.fails += 1
