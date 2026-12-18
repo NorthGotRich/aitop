@@ -8,6 +8,7 @@ from __future__ import annotations
 import ctypes
 import math
 import struct
+import sys
 import time
 from ctypes import POINTER, byref, c_char_p, c_int32, c_size_t, c_uint32, c_void_p
 from dataclasses import dataclass, field
@@ -437,6 +438,8 @@ class MacSensors:
         return out
 
     def sample(self) -> SensorSnapshot:
+        if sys.platform != "darwin" and self._own:
+            return SensorSnapshot(self.clock(), FanState("unavailable", reason="Apple hardware telemetry requires macOS"), None)
         fans = self.fans()
         gpu = self.gpu()
         rails = self.power()

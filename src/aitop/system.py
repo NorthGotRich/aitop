@@ -2,32 +2,41 @@
 from __future__ import annotations
 
 import ctypes
+import ipaddress
 import os
+import platform
 import re
 import socket
 import subprocess
+import sys
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import psutil
 
 HISTORY = 300  # 5 min at 1 Hz: enough samples to fill a full-width braille graph
 SPARK = 16
-PROC_ATTRS = ["pid", "ppid", "name", "create_time", "cpu_times", "memory_info", "status", "num_threads", "uids"]
+PROC_ATTRS = ["pid", "ppid", "name", "create_time", "cpu_times", "memory_info", "status", "num_threads"]
+if hasattr(psutil.Process, "uids"):
+    PROC_ATTRS.append("uids")
 NET_SCOPE = re.compile(r"^en\d+$")  # physical/Wi-Fi links; utun/bridge/awdl tunnels would double count
 DATA_VOLUME = "/System/Volumes/Data"  # APFS user data; "/" is the small sealed system snapshot
 
 
 def active_links() -> set[str]:
-    """en* interfaces that are up and hold a routable address (idle Thunderbolt ports have none)."""
+    """Up interfaces with usable addresses; macOS counts its en* links only."""
     stats = psutil.net_if_stats()
     out = set()
     for name, addrs in psutil.net_if_addrs().items():
-        if not NET_SCOPE.match(name) or name not in stats or not stats[name].isup:
+        if (sys.platform == "darwin" and not NET_SCOPE.match(name)) or name not in stats or not stats[name].isup:
             continue
         for a in addrs:
-            if a.family == socket.AF_INET or (a.family == socket.AF_INET6 and not a.address.startswith("fe80")):
+            if a.family not in (socket.AF_INET, socket.AF_INET6) or not a.address:
+                continue
+            address = ipaddress.ip_address(a.address)
+            if not (address.is_loopback or address.is_link_local or address.is_unspecified):
                 out.add(name)
                 break
     return out
@@ -71,7 +80,7 @@ class SystemSnapshot:
     per_core: tuple[float, ...]
     cpu_user: float | None
     cpu_sys: float | None
-    load: tuple[float, float, float]
+    load: tuple[float, float, float] | None
     mem_total: int
     mem_used: int
     mem_available: int
@@ -99,22 +108,28 @@ class SystemSnapshot:
     swap_out: float | None = None
 
 
-_LIBC = ctypes.CDLL(None, use_errno=True)
-_LIBC.sysctlbyname.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
-                               ctypes.c_void_p, ctypes.c_size_t]
+_SYSCTL_BY_NAME = None
+if sys.platform == "darwin":
+    _SYSCTL_BY_NAME = ctypes.CDLL(None, use_errno=True).sysctlbyname
+    _SYSCTL_BY_NAME.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                                ctypes.c_void_p, ctypes.c_size_t]
 
 
 def sysctl_int(name: str) -> int | None:
     """Numeric sysctl read in-process (cheap enough per frame); None when the key is missing."""
+    if _SYSCTL_BY_NAME is None:
+        return None
     buf = ctypes.c_uint64(0)
     size = ctypes.c_size_t(ctypes.sizeof(buf))
-    if _LIBC.sysctlbyname(name.encode(), ctypes.byref(buf), ctypes.byref(size), None, 0) != 0:
+    if _SYSCTL_BY_NAME(name.encode(), ctypes.byref(buf), ctypes.byref(size), None, 0) != 0:
         return None
     return buf.value & ((1 << (8 * size.value)) - 1) if size.value < 8 else buf.value
 
 
 def sysctl(name: str) -> str:
-    """One-shot sysctl read at startup (never per frame)."""
+    """One-shot macOS sysctl read at startup (never per frame)."""
+    if sys.platform != "darwin":
+        return "—"
     try:
         out = subprocess.run(["/usr/sbin/sysctl", "-n", name], capture_output=True,
                              text=True, timeout=2, check=False).stdout.strip()
@@ -124,7 +139,7 @@ def sysctl(name: str) -> str:
 
 
 def cpu_brand() -> str:
-    return sysctl("machdep.cpu.brand_string")
+    return sysctl("machdep.cpu.brand_string") if sys.platform == "darwin" else platform.machine()
 
 
 def counter_rates(prev: dict, cur: dict, elapsed: float) -> dict:
@@ -210,7 +225,7 @@ def cpu_usage(prev, cur, last_cores, last_total):
         cores.append(max(0.0, min(100.0, 100.0 * (1 - d_idle / d_total))))
         span += d_total
         busy += d_total - d_idle
-        user += (b.user + b.nice) - (a.user + a.nice)
+        user += b.user - a.user + getattr(b, "nice", 0) - getattr(a, "nice", 0)
         system += b.system - a.system
     if span <= 0:
         return tuple(cores), last_total
@@ -252,7 +267,7 @@ class SystemSampler:
         vm = psutil.virtual_memory()
         sw = psutil.swap_memory()
         try:
-            du = psutil.disk_usage(DATA_VOLUME if os.path.isdir(DATA_VOLUME) else "/")
+            du = psutil.disk_usage(DATA_VOLUME if os.path.isdir(DATA_VOLUME) else Path.home().anchor)
             disk_used, disk_total = du.used, du.total
         except OSError:
             disk_used = disk_total = None
@@ -291,7 +306,8 @@ class SystemSampler:
         return SystemSnapshot(
             t=now, wall=time.time(), cpu_total=cpu_total, per_core=per_core if not first else tuple(),
             cpu_user=cpu_user, cpu_sys=cpu_sys,
-            load=os.getloadavg(), mem_total=vm.total, mem_used=used, mem_available=vm.available,
+            load=os.getloadavg() if hasattr(os, "getloadavg") else None,
+            mem_total=vm.total, mem_used=used, mem_available=vm.available,
             mem_wired=getattr(vm, "wired", None), mem_compressed=compressed,
             swap_total=sw.total, swap_used=sw.used, mem_pressure=pressure, swap_in=swap_in, swap_out=swap_out,
             battery=battery, disk_used=disk_used, disk_total=disk_total,

@@ -4,7 +4,8 @@ from __future__ import annotations
 import curses
 import math
 import os
-import pwd
+import socket
+import sys
 import threading
 import textwrap
 import time
@@ -12,7 +13,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from agenthealth.live import Live
+if os.name == "posix":
+    import pwd
 
 from . import config
 from .health import inspector
@@ -130,7 +132,14 @@ class SensorThread:
     def __init__(self):
         self.sensors = MacSensors()
         self.health = ()
-        self.classifier = Live()
+        try:
+            from agenthealth.live import Live
+        except ModuleNotFoundError as e:
+            if e.name != "agenthealth":
+                raise
+            self.classifier = None
+        else:
+            self.classifier = Live()
         self.latest: SensorSnapshot | None = None
         self.history: deque[SensorSnapshot] = deque(maxlen=300)  # five minutes at SENSOR_SEC
         self.stop = threading.Event()
@@ -145,7 +154,8 @@ class SensorThread:
                 sample = self.sensors.sample()
                 self.history.append(sample)
                 self.latest = sample
-                self.health = self.classifier.poll(sample)
+                if self.classifier is not None:
+                    self.health = self.classifier.poll(sample)
                 self.stop.wait(SENSOR_SEC)
         finally:
             self.sensors.close()
@@ -209,7 +219,8 @@ class Monitor:
         self.sensors = SensorThread()
         self.usage = UsageService(tokenwatch)
         self.cloud = CloudMonitor(offline=offline)
-        self.limits = LM.LimitsService(providers=[cls() for cls in LM.BUILTIN] + LM.custom_providers(config.path()))
+        providers = [cls() for cls in LM.BUILTIN] + LM.custom_providers(config.path()) if sys.platform == "darwin" else []
+        self.limits = LM.LimitsService(providers=providers)
         self.limits_applied = None
         self.bucket_seen: dict[str, int] = {}
         self.offline = offline
@@ -218,7 +229,7 @@ class Monitor:
         # Apple Silicon core clusters (e.g. "Super"/"Efficiency"); absent on other Macs.
         self.clusters = [(sysctl(f"hw.perflevel{i}.name"), sysctl(f"hw.perflevel{i}.logicalcpu")) for i in (0, 1)]
         self.clusters = [(n, int(c)) for n, c in self.clusters if c.isdigit()]
-        self.host = sanitize(os.uname().nodename.split(".")[0])
+        self.host = sanitize(socket.gethostname().split(".")[0])
         self.fan_hist = History()
         self.agent_hist: dict[tuple[int, float], deque] = {}
         self.sys: SystemSnapshot | None = None
@@ -287,6 +298,8 @@ class Monitor:
 def _username(uid: int | None, cache: dict = {}) -> str:  # noqa: B006 - process-lifetime cache
     if uid is None:
         return "—"
+    if os.name != "posix":
+        return str(uid)
     if uid not in cache:
         try:
             cache[uid] = pwd.getpwuid(uid).pw_name
@@ -374,7 +387,12 @@ class Painter:
             self.view_procs()
         elif st.view == "agents":
             if st.inspecting:
-                inspector(cv, st, self.m.sensors.classifier.reports)
+                classifier = getattr(self.m.sensors, "classifier", None)
+                if classifier is None:
+                    box(cv, 1, 0, w, self.height, "Session health", right="H back")
+                    cv.put(3, 2, clip("Install the optional agenthealth package to inspect sessions.", w - 4), R.DIM)
+                else:
+                    inspector(cv, st, classifier.reports)
             else:
                 self.view_agents()
         elif st.view == "fans":
@@ -1316,8 +1334,10 @@ class Painter:
         la = snap.load
 
         def load_row(yy):
-            load = f"Load avg {la[0]:.2f} {la[1]:.2f} {la[2]:.2f}"
+            load = f"Load avg {la[0]:.2f} {la[1]:.2f} {la[2]:.2f}" if la else "Load avg —"
             cv.put(yy, x + w - cells(load), load, R.MAIN)
+            if la is None:
+                return
             n = len(cores) or 1
             cv.put(yy, x, "load/core", R.DIM)
             cv.put(yy, x + 10, f"{la[0] / n:.2f}", R.grad("cpu", min(1, la[0] / n)))
@@ -2286,7 +2306,7 @@ class Painter:
         label, color = self._usage_tag()
         items = [
             ("CPU", fmt_pct(snap.cpu_total), R.grad("cpu", (snap.cpu_total or 0) / 100)),
-            ("Load", " ".join(f"{v:.2f}" for v in snap.load), R.MAIN),
+            ("Load", " ".join(f"{v:.2f}" for v in snap.load) if snap.load else "—", R.MAIN),
             ("Mem", f"{fmt_bytes(snap.mem_used)} / {fmt_bytes(snap.mem_total)}", R.MAIN),
             ("GPU", fmt_pct(sens.gpu if sens else None), R.MAIN),
             ("Fan", fan, R.MAIN),

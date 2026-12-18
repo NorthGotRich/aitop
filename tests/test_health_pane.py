@@ -1,6 +1,11 @@
 import unittest
 
-from agenthealth import Record
+try:
+    from agenthealth import Record
+except ModuleNotFoundError as e:
+    if e.name != "agenthealth":
+        raise
+    raise unittest.SkipTest("optional agenthealth integration package is not installed") from e
 from aitop.render import Canvas
 from aitop.ui import Painter, State
 from test_usage import fake_monitor

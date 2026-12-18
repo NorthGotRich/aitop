@@ -32,6 +32,8 @@ HIST_MIN = 60
 
 def load_tokenwatch(path: Path | None = None):
     """(module, None) or (None, reason). Only an explicit absolute path or the default checkout is used."""
+    if not hasattr(os, "getuid"):
+        return None, "Tokenwatch requires POSIX file ownership checks"
     path = path or DEFAULT_TOKENWATCH
     if not path.is_absolute():
         return None, "path must be absolute"

@@ -1,30 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 210" role="img" aria-labelledby="title">
-  <title id="title">aitop monitor with a mint signal trace</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 176" role="img" aria-labelledby="title">
+  <title id="title">aitop split terminal mark</title>
   <defs>
-    <linearGradient id="case" x2="0.85" y2="1">
-      <stop stop-color="#7ec3d1"/><stop offset=".5" stop-color="#3b7088"/><stop offset="1" stop-color="#193242"/>
-    </linearGradient>
-    <linearGradient id="glass" x2="0.8" y2="1">
-      <stop stop-color="#1c3c50"/><stop offset="1" stop-color="#0b1725"/>
-    </linearGradient>
-    <linearGradient id="trace" x2="1" y2="0">
-      <stop stop-color="#5eeac1"/><stop offset="1" stop-color="#b4ffeb"/>
-    </linearGradient>
-    <radialGradient id="halo">
-      <stop stop-color="#51d9ca" stop-opacity=".33"/><stop offset="1" stop-color="#51d9ca" stop-opacity="0"/>
-    </radialGradient>
+    <linearGradient id="frame" x2=".85" y2="1"><stop stop-color="#85c3d3"/><stop offset="1" stop-color="#44667e"/></linearGradient>
+    <linearGradient id="glass" x2=".8" y2="1"><stop stop-color="#233847"/><stop offset="1" stop-color="#101b29"/></linearGradient>
   </defs>
-  <circle cx="120" cy="100" r="96" fill="url(#halo)"/>
-  <path d="M29 127a94 94 0 0 1 33-99m108-5a93 93 0 0 1 43 87" fill="none" stroke="#76b9cc" stroke-width="1.5" stroke-opacity=".6" stroke-dasharray="2 6"/>
-  <path d="M25 60v12m-6-6h12m182 69v14m-7-7h14m-31-110v10m-5-5h10" fill="none" stroke="#6fd5c4" stroke-width="2.5" stroke-linecap="round"/>
-  <ellipse cx="120" cy="185" rx="60" ry="9" fill="#08131c" opacity=".23"/>
-  <path d="M106 143h28v23l19 10v6H87v-6l19-10z" fill="url(#case)" stroke="#26495d" stroke-width="2"/>
-  <path d="M94 176h52" fill="none" stroke="#aee4e6" stroke-opacity=".65" stroke-width="2" stroke-linecap="round"/>
-  <rect x="41" y="48" width="160" height="106" rx="17" fill="#071623" stroke="#214654" stroke-width="2"/>
-  <rect x="37" y="41" width="163" height="106" rx="17" fill="url(#case)" stroke="#a1dde4" stroke-width="2"/>
-  <rect x="45" y="49" width="147" height="88" rx="11" fill="url(#glass)" stroke="#112939" stroke-width="2"/>
-  <path d="M57 77h123M57 97h123m-123 20h123M78 62v64m20-64v64m20-64v64m20-64v64m20-64v64" stroke="#6db4cf" stroke-opacity=".22"/>
-  <path d="M57 110h22l16-25 15 36 20-51 16 29h34" stroke="#6ef5d4" stroke-opacity=".2" stroke-width="10" fill="none" stroke-linejoin="round"/>
-  <path d="M57 110h22l16-25 15 36 20-51 16 29h34" stroke="url(#trace)" stroke-width="3.5" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
-  <circle cx="59" cy="62" r="2.2" fill="#ffb479"/><circle cx="67" cy="62" r="2.2" fill="#7eeaf7"/><circle cx="75" cy="62" r="2.2" fill="#d8a6ff"/>
+  <path d="M21 52V42q0-12 12-12h16m102 0h16q12 0 12 12v10m0 65v10q0 12-12 12h-16m-102 0H33q-12 0-12-12v-10" fill="none" stroke="#6aa7ba" stroke-opacity=".74" stroke-width="3" stroke-linecap="round"/>
+  <rect x="30" y="41" width="140" height="94" rx="13" fill="#0b1520" opacity=".36"/>
+  <rect x="30" y="36" width="140" height="94" rx="13" fill="url(#glass)" stroke="url(#frame)" stroke-width="2"/>
+  <path d="M30 56h140m-61 0v74M40 78h59m-59 21h59" fill="none" stroke="#6c99b3" stroke-opacity=".45"/>
+  <circle cx="43" cy="46" r="2.5" fill="#f1a476"/><circle cx="51" cy="46" r="2.5" fill="#7ce0dc"/><circle cx="59" cy="46" r="2.5" fill="#c2a6f6"/>
+  <path d="M42 99h13l8-18 10 29 12-39 8 28h9" fill="none" stroke="#9af5d5" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M121 73h13m8 0h14" stroke="#f3b280" stroke-width="5" stroke-linecap="round"/>
+  <path d="M121 91h21m8 0h6" stroke="#7dd8ec" stroke-width="5" stroke-linecap="round"/>
+  <path d="M121 109h9m8 0h18" stroke="#c3a5f7" stroke-width="5" stroke-linecap="round"/>
+  <path d="M85 143h30l7 9H78z" fill="url(#frame)"/>
 </svg>

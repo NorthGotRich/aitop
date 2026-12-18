@@ -285,10 +285,12 @@ class ModelTest(unittest.TestCase):
 
 
 class LoaderTest(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "getuid"), "requires POSIX file ownership")
     def test_missing_and_relative(self):
         self.assertEqual(load_tokenwatch(Path("/nonexistent/tokenwatch.py")), (None, "not found"))
         self.assertEqual(load_tokenwatch(Path("tokenwatch.py"))[1], "path must be absolute")
 
+    @unittest.skipUnless(hasattr(os, "getuid"), "requires POSIX file ownership")
     def test_writable_by_others_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "tokenwatch.py"
@@ -297,6 +299,10 @@ class LoaderTest(unittest.TestCase):
             self.assertEqual(load_tokenwatch(p)[1], "writable by others")
             p.chmod(0o644)
             self.assertTrue(load_tokenwatch(p)[1].startswith("incompatible"))
+
+    @unittest.skipIf(hasattr(os, "getuid"), "Windows-only loader behavior")
+    def test_loader_refuses_plugins_without_posix_ownership(self):
+        self.assertEqual(load_tokenwatch(), (None, "Tokenwatch requires POSIX file ownership checks"))
 
     def test_service_unavailable_message(self):
         s = UsageService(Path("/nonexistent/tokenwatch.py"))

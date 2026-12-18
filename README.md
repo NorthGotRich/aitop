@@ -1,16 +1,17 @@
 <p align="center">
-  <img src="assets/aitop-mark.svg" width="216" height="189" alt="aitop monitor with a mint signal trace">
+  <img src="assets/aitop-mark.svg" width="200" height="176" alt="aitop split terminal logo: system pulse and provider meters">
 </p>
 
 <h1 align="center">aitop</h1>
 
 <p align="center">
-  <strong>Your Mac, your agents, and your token budget on one screen.</strong><br>
-  aitop brings btop-style system telemetry together with local agent activity, model-by-model token burn, and provider limits. See what’s busy, what’s stalled, and where your usage is going without switching tools.
+  <strong>One terminal for system load, coding agents, and token burn.</strong><br>
+  See which processes are using your machine, which agents own them, and how quickly configured providers are burning tokens. Built for macOS, with a Windows system-monitoring preview.
 </p>
 
 <p align="center">
   <a href="#quick-start"><img src="https://img.shields.io/badge/macOS-native-2384b6" alt="Native macOS support"></a>
+  <a href="#platform-support"><img src="https://img.shields.io/badge/Windows-x64_preview-536f91" alt="Windows x64 preview"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.14%2B-3776ab?logo=python&amp;logoColor=white" alt="Python 3.14 or later"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/source-v0.1.0-208574" alt="Source version 0.1.0"></a>
   <a href="#live-plan-limits-opt-in"><img src="https://img.shields.io/badge/provider_access-opt--in-576777" alt="Provider access is opt-in"></a>
@@ -18,13 +19,14 @@
 </p>
 
 <p align="center">
-  <a href="assets/aitop-usage.png"><img src="assets/aitop-usage.png" width="920" alt="aitop Usage view with separate Claude, Codex, and Cursor graphs, plan windows, and per-model token totals"></a><br>
-  <sub>The Usage view: recent burn, plan windows, and model-level spend. Sample data and development palette.</sub>
+  <a href="assets/aitop-overview.png"><img src="assets/aitop-overview.png" width="960" alt="aitop Overview showing CPU, GPU, memory, network, disk, processes, agents, token burn, and provider limits"></a><br>
+  <sub>Overview, rendered by aitop from a sanitized macOS sample. Click any capture to enlarge it.</sub>
 </p>
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="#what-you-can-see">Views</a> ·
+  <a href="#pane-gallery">Pane gallery</a> ·
+  <a href="#platform-support">Platform support</a> ·
   <a href="#session-health">Session health</a> ·
   <a href="#live-plan-limits-opt-in">Provider limits</a> ·
   <a href="#development">Development</a>
@@ -32,14 +34,13 @@
 
 ## Quick start
 
-Requires macOS, [uv](https://docs.astral.sh/uv/), and Python 3.14. Keep the `agenthealth` checkout beside `aitop`; the lockfile uses it as a local dependency.
+Install [uv](https://docs.astral.sh/uv/) and use Python 3.14. The base install needs neither provider credentials nor a separate checkout. On Windows x64, run these commands in PowerShell or Windows Terminal.
 
 ```sh
-git clone https://github.com/NorthGotRich/agenthealth.git
 git clone https://github.com/NorthGotRich/aitop.git
 cd aitop
 uv sync --locked
-uv run aitop --offline
+uv run --locked aitop --offline
 ```
 
 | To do this | Run |
@@ -49,9 +50,24 @@ uv run aitop --offline
 | Keep provider requests off | `uv run aitop --offline` |
 | Use a different local Tokenwatch script | `uv run aitop --tokenwatch /absolute/path/to/tokenwatch.py` |
 
-CPU, memory, and processes work without Tokenwatch. Token burn and pricing use your local Tokenwatch setup (`~/Projects/tokenwatch/tokenwatch.py` by default).
+### Optional integrations
 
-## What you can see
+- **Session Health:** If you already have access to [agenthealth](https://github.com/NorthGotRich/agenthealth), run `uv run --with ../agenthealth aitop --offline` with the two checkouts side by side. The base monitor works without it.
+- **Token burn and pricing (macOS):** aitop reads a trusted local Tokenwatch checkout, at `~/Projects/tokenwatch/tokenwatch.py` by default. Pass `--tokenwatch /absolute/path/to/tokenwatch.py` to point to another local copy. Without it, model-level burn and spend are unavailable.
+- **Provider limits (macOS):** Connect accounts only if you want live provider windows. `--offline` leaves provider polling off.
+
+## Platform support
+
+| Capability | macOS | Windows x64 preview |
+| --- | --- | --- |
+| CPU, memory, disk, network, processes | Yes | Yes |
+| Local agent process detection | Yes | Recognized executables and launchers only |
+| Fan RPM, temperatures, Apple GPU / power | Apple hardware when available | Unavailable |
+| Tokenwatch and live plan limits | Opt-in integrations | Unavailable |
+
+Try `uv run --locked aitop --once --offline` if you only need a snapshot or your terminal cannot open the interactive dashboard. Windows does not report a Unix load average here.
+
+## Pane gallery
 
 | Key | View | Use it to |
 | --- | --- | --- |
@@ -60,6 +76,24 @@ CPU, memory, and processes work without Tokenwatch. Token burn and pricing use y
 | `3` | Agents | Inspect local agent trees, metered sessions, optional cloud jobs, and health flags. |
 | `4` | Usage | Compare five-minute burn, per-model cost, and provider reset windows. |
 | `5` / `f` | Fans | Check fan speeds, temperatures, and power where macOS exposes them. |
+
+### Processes · `2`
+
+[![Processes sorted by CPU, with memory, threads, and agent attribution](assets/aitop-processes.png)](assets/aitop-processes.png)
+
+### Agents and Session Health · `3`
+
+[![Local clients, metered sessions, and the Session Health status list](assets/aitop-agents.png)](assets/aitop-agents.png)
+
+### Usage · `4`
+
+[![Five-minute burn and cost estimates, provider limits, and token use by model](assets/aitop-usage.png)](assets/aitop-usage.png)
+
+### Fans and thermals · `5`
+
+[![Two example Mac fans with RPM history, targets, thermal readings, and power](assets/aitop-fans.png)](assets/aitop-fans.png)
+
+All five captures use the application’s real pane renderer with sample readings. They contain no live account, transcript, or process data.
 
 ## Session health
 
@@ -98,6 +132,8 @@ Press `m` for the menu, `o` for Options. Options has tabs (general, cpu, layout,
 </details>
 
 ## Live plan limits (opt-in)
+
+Live account connections use the macOS Keychain. This section applies to macOS.
 
 Claude's `5h` session and `7d` weekly windows appear together under **Limits** or on `4` for usage. These are provider percentages, not the local five-hour spend block. `—` means no current reading, not 0%. If the overview is cramped, use `4` to see plan limits.
 

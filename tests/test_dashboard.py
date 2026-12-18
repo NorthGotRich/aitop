@@ -1,14 +1,15 @@
 import unittest
+from collections import namedtuple
 from datetime import datetime
 from types import SimpleNamespace
 
-from agenthealth import Record
 from aitop import limits as LM, render as R
 from aitop.ui import Painter, State
 from aitop.usage import LimitRow, UsageModel
 from test_usage import fake_monitor, row
 
 NOW = datetime(2026, 6, 8, 12).timestamp()
+Record = namedtuple("Record", "session_id provider project status cause")
 
 
 class DashboardTest(unittest.TestCase):

@@ -6,12 +6,14 @@ arguments are never inspected, stored or displayed.
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 
 import psutil
 
 INTERPRETERS = {"node", "bun", "deno", "python", "python3"}
 HOME = os.path.expanduser("~")
+WINDOWS_USER = psutil.Process().username() if sys.platform == "win32" else None
 
 
 @dataclass(frozen=True)
@@ -37,7 +39,10 @@ class Agent:
 
 
 def _base(path: str) -> str:
-    return path.rstrip("/").rsplit("/", 1)[-1]
+    if sys.platform == "win32":
+        path = path.replace("\\", "/")
+    name = path.rstrip("/").rsplit("/", 1)[-1]
+    return name.lower().removesuffix(".exe") if sys.platform == "win32" else name
 
 
 def _script(argv: list[str]) -> str:
@@ -50,15 +55,19 @@ def _script(argv: list[str]) -> str:
 
 def classify(exe: str, argv: list[str]) -> Kind | None:
     """Agent kind from executable path and launcher argv. Arguments beyond argv[1] are never read."""
+    if sys.platform == "win32":
+        exe = exe.replace("\\", "/")
     a0 = _base(argv[0]) if argv else ""
     eb = _base(exe) if exe else ""
     sub = argv[1] if len(argv) > 1 else ""
     if a0 in INTERPRETERS or eb in INTERPRETERS:
-        script = _script(argv)
+        raw_script = _script(argv)
+        script = raw_script.replace("\\", "/") if sys.platform == "win32" else raw_script
         if script.endswith("@openai/codex/bin/codex.js"):
             return Kind("Codex", "client", launcher=True)
         if script.endswith("/packages/coding-agent/src/cli.ts"):
-            nxt = argv[argv.index(script) + 1] if argv.index(script) + 1 < len(argv) else ""
+            tail = argv[argv.index(raw_script) + 1:]
+            nxt = tail[0] if tail else ""
             return Kind("Antler", "service" if nxt.startswith("__omp_worker") else "client")
         sb = _base(script)
         if sb in ("gemini", "opencode", "claude", "codex") and "/bin/" in script:
@@ -98,6 +107,8 @@ def read_evidence(pid: int, create: float) -> tuple[str, list[str]] | None:
         if p.create_time() != create:
             return None
         with p.oneshot():
+            if WINDOWS_USER is not None and p.username() != WINDOWS_USER:
+                return None
             try:
                 exe = p.exe() or ""
             except (psutil.AccessDenied, psutil.ZombieProcess, OSError):
@@ -112,7 +123,7 @@ class AgentDetector:
     """Classifies each same-user process identity once; recomputes the tree attribution every tick."""
 
     def __init__(self, uid: int | None = None, evidence=read_evidence):
-        self.uid = os.getuid() if uid is None else uid
+        self.uid = os.getuid() if uid is None and hasattr(os, "getuid") else uid
         self.evidence = evidence
         self.kinds: dict[tuple[int, float], Kind | None] = {}
         self.owner: dict[int, str] = {}  # pid -> tool of the agent tree it belongs to (last update)

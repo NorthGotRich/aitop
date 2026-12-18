@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 def parse(argv=None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(prog="aitop", description="Terminal system, AI agent and token burn monitor for macOS")
+    p = argparse.ArgumentParser(prog="aitop", description="Terminal system and AI agent monitor")
     p.add_argument("--offline", action="store_true", help="never contact cloud agent providers")
     p.add_argument("--tokenwatch", metavar="PATH", type=Path, help="absolute path to a trusted tokenwatch.py")
     p.add_argument("--once", action="store_true", help="print one plain-text screen and exit")

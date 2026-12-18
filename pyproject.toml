@@ -1,14 +1,14 @@
 [project]
 name = "aitop"
 version = "0.1.0"
-description = "Terminal system, AI agent and token burn monitor for macOS"
+description = "Terminal system and AI agent monitor for macOS and Windows"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "psutil>=7.1,<8",
     "wcwidth>=0.2",
     "watchfiles>=1,<2",
-    "agenthealth",
+    "windows-curses>=2.4.2,<3; sys_platform == 'win32'",
 ]
 
 [project.scripts]
@@ -18,5 +18,3 @@ aitop = "aitop.cli:main"
 requires = ["uv_build>=0.9,<0.13"]
 build-backend = "uv_build"
 
-[tool.uv.sources]
-agenthealth = { path = "../agenthealth", editable = true }
