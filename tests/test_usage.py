@@ -258,10 +258,12 @@ class ModelTest(unittest.TestCase):
         self.assertAlmostEqual(s.total.m5.unpriced_share, 0.5)
 
     def test_session_pace_partial_cost_and_anonymous_usage(self):
+        # Use a local-noon base far from midnight and from the Windows epoch boundary.
+        base = datetime(2026, 6, 8, 12).timestamp()
         model = UsageModel()
-        model.set_rows([row(600, rep=0.25), row(900, est=0.10, fresh=200),
-                        row(920, model="new"), row(990, session="")])
-        snapshot = model.snapshot(1000)
+        model.set_rows([row(base + 600, rep=0.25), row(base + 900, est=0.10, fresh=200),
+                        row(base + 920, model="new"), row(base + 990, session="")])
+        snapshot = model.snapshot(base + 1000)
         session, = snapshot.sessions
         self.assertEqual(session.model, "new")
         self.assertEqual(session.m5.tokens / 5, 400)
@@ -270,17 +272,17 @@ class ModelTest(unittest.TestCase):
         self.assertAlmostEqual(session.m5.known_usd * 12, 1.2)
         self.assertAlmostEqual(session.h1.known_usd, 0.35)
         self.assertEqual(session.today.tokens, 3000)
-        late = model.snapshot(920 + 3700)  # idle for over an hour: still listed for today, with no 1 h usage
-        if late.day_start <= 600:
-            self.assertEqual((late.sessions[0].h1.tokens, late.sessions[0].today.tokens), (0, 3000))
+        late = model.snapshot(base + 920 + 3700)  # idle for over an hour, but still listed today
+        self.assertEqual((late.sessions[0].h1.tokens, late.sessions[0].today.tokens), (0, 3000))
         self.assertEqual(sum(session.history), 3000)
         self.assertEqual(snapshot.total.h1.tokens, 4000)
-        self.assertEqual(model.snapshot(1300).sessions[0].m5.tokens, 0)
+        self.assertEqual(model.snapshot(base + 1300).sessions[0].m5.tokens, 0)
 
     def test_unpriced_only_shows_no_rate(self):
         m = UsageModel()
-        m.set_rows([row(1000.0)])
-        s = m.snapshot(1010.0)
+        now = NOW.timestamp()
+        m.set_rows([row(now - 10)])
+        s = m.snapshot(now)
         self.assertIsNone(s.total.usd_hr)
 
 
