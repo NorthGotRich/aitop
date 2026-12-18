@@ -104,8 +104,14 @@ class SystemSnapshot:
     boot: float
     history: dict = field(default_factory=dict, compare=False)  # name -> list[float|None]
     mem_pressure: str | None = None  # macOS system pressure state, not the percentage of RAM used
-    swap_in: float | None = None  # psutil paging counters, bytes/s
+    swap_in: float | None = None  # swap traffic, bytes/s (macOS swapins/swapouts, not file pageins)
     swap_out: float | None = None
+    mem_app: int | None = None  # anonymous pages minus purgeable, as Activity Monitor's "App Memory"
+    mem_cached: int | None = None  # file-backed + purgeable pages the kernel can drop without paging
+    mem_free_level: int | None = None  # macOS memorystatus free percentage behind the pressure state
+    page_in: float | None = None  # file-backed pageins, bytes/s
+    compress: float | None = None  # pages entering the compressor, bytes/s
+    decompress: float | None = None  # pages leaving the compressor, bytes/s
 
 
 _SYSCTL_BY_NAME = None
@@ -113,6 +119,40 @@ if sys.platform == "darwin":
     _SYSCTL_BY_NAME = ctypes.CDLL(None, use_errno=True).sysctlbyname
     _SYSCTL_BY_NAME.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
                                 ctypes.c_void_p, ctypes.c_size_t]
+
+
+class VMStatistics64(ctypes.Structure):
+    """<mach/vm_statistics.h> vm_statistics64; counts are pages."""
+    _fields_ = [*((n, ctypes.c_uint32) for n in ("free", "active", "inactive", "wire")),
+                *((n, ctypes.c_uint64) for n in ("zero_fill", "reactivations", "pageins", "pageouts", "faults",
+                                                  "cow_faults", "lookups", "hits", "purges")),
+                ("purgeable", ctypes.c_uint32), ("speculative", ctypes.c_uint32),
+                *((n, ctypes.c_uint64) for n in ("decompressions", "compressions", "swapins", "swapouts")),
+                *((n, ctypes.c_uint32) for n in ("compressor", "throttled", "external", "internal")),
+                ("uncompressed", ctypes.c_uint64)]
+
+
+HOST_VM_INFO64 = 4
+_HOST_STATISTICS64 = None
+_HOST = 0
+if sys.platform == "darwin":
+    _libc = ctypes.CDLL(None)
+    _libc.mach_host_self.restype = ctypes.c_uint32
+    _HOST_STATISTICS64 = _libc.host_statistics64
+    _HOST_STATISTICS64.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    _HOST = _libc.mach_host_self()  # one send right for the process; per-call lookups would leak references
+PAGE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+
+
+def vm_statistics() -> VMStatistics64 | None:
+    """Mach VM page counters read in-process (what vm_stat and Activity Monitor use); None off macOS."""
+    if _HOST_STATISTICS64 is None:
+        return None
+    out = VMStatistics64()
+    count = ctypes.c_uint32(ctypes.sizeof(out) // 4)
+    if _HOST_STATISTICS64(_HOST, HOST_VM_INFO64, ctypes.byref(out), ctypes.byref(count)) != 0:
+        return None
+    return out
 
 
 def sysctl_int(name: str) -> int | None:
@@ -242,7 +282,7 @@ class SystemSampler:
         self.prev_net: dict = {}
         self.hist = {k: History() for k in ("time", "cpu", "cpu_sys", "mem", "swap", "net_rx", "net_tx",
                                             "disk_r", "disk_w", "gpu")}
-        self.prev_swap: tuple[int, int] | None = None
+        self.prev_paging: dict = {}
         self.prev_times = psutil.cpu_times(percpu=True)
         self.core_hist: list[History] = []
         self.core_last: list[float] = []
@@ -291,11 +331,21 @@ class SystemSampler:
         used = vm.total - vm.available
         level = sysctl_int("kern.memorystatus_vm_pressure_level")
         pressure = {1: "normal", 2: "warning", 4: "critical"}.get(level)
-        compressed = sysctl_int("vm.compressor_bytes_used")
-        swap_in = swap_out = None
-        if self.prev_swap is not None and elapsed > 0 and sw.sin >= self.prev_swap[0] and sw.sout >= self.prev_swap[1]:
-            swap_in, swap_out = (sw.sin - self.prev_swap[0]) / elapsed, (sw.sout - self.prev_swap[1]) / elapsed
-        self.prev_swap = (sw.sin, sw.sout)
+        free_level = sysctl_int("kern.memorystatus_level")
+        vms = vm_statistics()
+        if vms is not None:
+            # psutil's macOS sin/sout are all pageins/pageouts (mostly file reads); swap traffic is separate.
+            app, cached, compressed = ((vms.internal - vms.purgeable) * PAGE, (vms.external + vms.purgeable) * PAGE,
+                                       vms.compressor * PAGE)
+            paging = (vms.swapins * PAGE, vms.swapouts * PAGE, vms.pageins * PAGE,
+                      vms.compressions * PAGE, vms.decompressions * PAGE)
+        else:
+            app = compressed = None
+            cached = getattr(vm, "cached", None)
+            paging = (sw.sin, sw.sout)
+        rates = counter_rates(self.prev_paging, {"vm": paging}, elapsed).get("vm", ())
+        self.prev_paging = {"vm": paging}
+        swap_in, swap_out, page_in, compress, decompress = rates + (None,) * (5 - len(rates))
         for k, v in (("time", now), ("cpu", cpu_total), ("cpu_sys", cpu_sys),
                      ("mem", 100.0 * used / vm.total if vm.total else None),
                      ("swap", 100.0 * sw.used / sw.total if sw.total else None), ("net_rx", rx), ("net_tx", tx),
@@ -310,6 +360,8 @@ class SystemSampler:
             mem_total=vm.total, mem_used=used, mem_available=vm.available,
             mem_wired=getattr(vm, "wired", None), mem_compressed=compressed,
             swap_total=sw.total, swap_used=sw.used, mem_pressure=pressure, swap_in=swap_in, swap_out=swap_out,
+            mem_app=app, mem_cached=cached, mem_free_level=free_level,
+            page_in=page_in, compress=compress, decompress=decompress,
             battery=battery, disk_used=disk_used, disk_total=disk_total,
             disk_read=dr, disk_write=dw, net_rx=rx, net_tx=tx, net_ifaces=tuple(sorted(net_now)),
             net_rx_total=sum(v[0] for v in net_now.values()), net_tx_total=sum(v[1] for v in net_now.values()),

@@ -114,7 +114,7 @@ Use **↑/↓** or **`j` / `k`** to select, **Tab** to switch the active list, *
 | Panel | Contents |
 |---|---|
 | ¹ cpu | Total CPU braille graph mirrored with GPU utilization, user/system split, per-core meters and sparklines, performance/efficiency cluster temperatures, system power with adapter and battery rails, battery state, load average, GPU renderer/tiler/VRAM, uptime |
-| Memory | RAM and swap histories with local percentage ranges, pressure status, wired, compressed and available memory, estimated app memory, paging rates and disk capacity |
+| Memory | RAM and swap histories with local percentage ranges, pressure status and free level, Activity Monitor's app, wired, compressed and cached memory (with a composition bar on wide panes), compressor and file paging rates, swap traffic, the largest resident processes as rows allow, and disk capacity |
 | Network & disk | Mirrored download/upload and disk read/write histories on paired log scales. Current rates, recent peaks (in parentheses or next to `·` in narrow panels), and totals for active `en*` links |
 | ⁴ Token burn | Five-minute token pace and hourly cost rate, last hour by minute, and totals for the hour and today. Wider panels compare windows, cache and provider shares |
 | limits | Plan windows per provider (5-hour, weekly, billing cycle, monthly quotas): % used, projection to reset, time to reset. Live for connected accounts, otherwise from local logs |

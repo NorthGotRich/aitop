@@ -165,9 +165,10 @@ class DashboardTest(unittest.TestCase):
         history = dict(time=[1, 2, 3], cpu=[10, 20, 30], mem=[80, 80.4, 80.8], swap=[30, 30.5, 31],
                        net_rx=[20, 0, 1000000], net_tx=[1000, 0, 0], disk_r=[0, 20000, 0], disk_w=[500, 0, 0])
         mon.sys = SimpleNamespace(history=history, cpu_total=30, mem_used=808, mem_total=1000, mem_pressure=None,
-                                  swap_used=31, swap_total=100, disk_used=100, disk_total=200, net_ifaces=('en0',),
-                                  net_rx_total=2000000, net_tx_total=2000, net_rx=1000000, net_tx=0,
-                                  disk_read=0, disk_write=0)
+                                  mem_free_level=None, swap_used=31, swap_total=100, disk_used=100, disk_total=200,
+                                  net_ifaces=('en0',), net_rx_total=2000000, net_tx_total=2000, net_rx=1000000,
+                                  net_tx=0, disk_read=0, disk_write=0, mem_app=None, mem_wired=None,
+                                  mem_compressed=None, mem_cached=None, procs=())
         cv = R.Canvas(56, 8)
         painter = Painter(mon, State(), cv)
         painter.mem_box(0, 0, 28, 7)
@@ -177,3 +178,34 @@ class DashboardTest(unittest.TestCase):
         for y in (1, 3, 4, 6):
             self.assertRegex(''.join(cv.ch[y][29:55]), '[\u2801-\u28ff]')
         self.assertIn("20K", "".join(cv.ch[5][29:55]))  # read peak remains after the disk goes idle
+
+    def test_memory_pane_adds_composition_activity_and_top_consumers_as_rows_allow(self):
+        from aitop.system import Proc
+
+        G = 1 << 30
+        mon = fake_monitor()
+        history = dict(time=[1, 2, 3], cpu=[10, 20, 30], mem=[70, 75, 80], swap=[10, 12, 15])
+        procs = tuple(Proc(i, 1, 0.0, f"proc{i}", 1.0, i * G // 4, "running", 1, 501) for i in range(1, 9))
+        mon.sys = SimpleNamespace(history=history, cpu_total=30, mem_used=13 * G, mem_total=16 * G,
+                                  mem_pressure="warning", mem_free_level=23, swap_used=G, swap_total=4 * G,
+                                  disk_used=100, disk_total=200, mem_app=5 * G, mem_wired=3 * G,
+                                  mem_compressed=4 * G, mem_cached=2 * G, swap_in=1 << 20, swap_out=0,
+                                  compress=8 << 20, decompress=2 << 20, page_in=1 << 20, procs=procs)
+        cv = R.Canvas(64, 21)
+        Painter(mon, State(), cv).mem_box(0, 0, 64, 21)
+        text = cv.text()
+        self.assertIn("pressure warning · 23% free", text)
+        self.assertRegex(text, r"app 5\.0G +wired 3\.0G +comp 4\.0G +cache 2\.0G")
+        bar = next(line for line in text.splitlines() if "█" in line)
+        self.assertEqual(bar.count("█"), round(14 / 16 * 62))  # used categories fill their share of the width
+        self.assertRegex(text, r"compr 8\.0M/s .*decompr 2\.0M/s")
+        self.assertRegex(text, r"in 1\.0M/s +out 0B/s")
+        self.assertIn("proc8", text)
+        self.assertNotIn("proc3", text)  # five largest only
+        self.assertTrue(all(row[63] == "│" for row in cv.ch[1:-1]))
+
+        cv = R.Canvas(28, 9)  # narrow: categories pair up instead of overflowing
+        Painter(mon, State(), cv).mem_box(0, 0, 28, 9)
+        self.assertRegex(cv.text(), r"app 5\.0G +comp 4\.0G")
+        self.assertRegex(cv.text(), r"wired 3\.0G +cache 2\.0G")
+        self.assertTrue(all(row[27] == "│" for row in cv.ch[1:-1]))

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import curses
+import heapq
 import math
 import os
 import socket
@@ -115,7 +116,8 @@ HELP = [
     ("Readings", ""),
     ("CPU%", "process: share of one core (can exceed 100%); host: busy % of all cores"),
     ("tree%", "agent CPU including descendant tools; self% is the agent process alone"),
-    ("Mem", "used = total − available; RSS per process"),
+    ("Mem", "used = total − available; app/wired/comp/cache as Activity Monitor; RSS per process"),
+    ("Swap in/out", "swap traffic only; file pageins and compressor rates are listed separately"),
     ("Net", "active en* interfaces only (tunnels excluded to avoid double counting)"),
     ("Fan/GPU/°C", "read-only Apple SMC and IOAccelerator; — means unavailable"),
     ("tok/min", "5-minute average from local journals; fresh excludes cache reads"),
@@ -1534,12 +1536,17 @@ class Painter:
 
     # ---------------------------------------------------------------- mem / net
     def mem_box(self, y: int, x: int, w: int, h: int) -> None:
-        """RAM and swap usage on labeled local ranges; shares and byte counts remain absolute."""
+        """RAM and swap usage on labeled local ranges; shares and byte counts remain absolute.
+
+        Rows beyond the minimum go, in order, to the RAM composition, swap traffic, taller charts,
+        compressor activity and the largest resident processes."""
         cv, s = self.cv, self.sys
         pressure = s.mem_pressure if s else None
         color = {"warning": R.AMBER, "critical": R.RED}.get(pressure, R.GREEN)
-        box(cv, y, x, w, h, "Memory", right=f"pressure {pressure}" if pressure and w >= 32 else pressure or "",
-            title_color=color)
+        right = f"pressure {pressure}" if pressure and w >= 32 else pressure or ""
+        if s is not None and s.mem_free_level is not None and len(right) + 20 <= w:
+            right += f" · {s.mem_free_level}% free"
+        box(cv, y, x, w, h, "Memory", right=right, title_color=color)
         if s is None:
             return
         ix, iw = x + 1, w - 2
@@ -1575,31 +1582,68 @@ class Painter:
             cv.put(yy, ix, left, R.DIM)
             cv.put(yy, ix + iw - len(right), right, R.DIM)
 
+        # Activity Monitor's categories; whatever is left of the total is free or speculative.
+        parts = [("app", s.mem_app, R.CYAN), ("wired", s.mem_wired, R.AMBER),
+                 ("comp", s.mem_compressed, R.HOTKEY), ("cache", s.mem_cached, R.GREEN)]
+        legend = "  ".join(f"{name} {fmt_mem(v)}" for name, v, _ in parts)
+        wide = len(legend) <= iw and all(v is not None for _, v, _ in parts)  # a partial bar would mislead
+
+        def mix(yy, row):
+            if wide and row == 0:  # one legend line; the second row becomes the composition bar
+                gap = min(6, (iw - len(legend)) // 3 + 2)
+                xx = ix
+                for name, v, c in parts:
+                    cv.put(yy, xx, name, c)
+                    cv.put(yy, xx + len(name) + 1, fmt_mem(v), R.MAIN)
+                    xx += len(name) + 1 + len(fmt_mem(v)) + gap
+            elif wide:
+                done = 0.0
+                for _, v, c in parts:
+                    if v is None or not s.mem_total:
+                        continue
+                    a, done = round(done * iw), done + v / s.mem_total
+                    cv.put(yy, ix + a, "█" * (min(iw, round(done * iw)) - a), c)
+                end = min(iw, round(done * iw))
+                cv.put(yy, ix + end, "·" * (iw - end), R.FAINT)
+            else:
+                (ln, lv, lc), (rn, rv, rc) = parts[row], parts[row + 2]  # app/comp first, then wired/cache
+                cv.put(yy, ix, f"{ln} {fmt_mem(lv)}", lc)
+                text = f"{rn} {fmt_mem(rv)}"
+                cv.put(yy, ix + iw - len(text), text, rc)
+
         # Reserve one trace per active device before spending extra rows on breakdowns.
         extra = h - 7 + (not s.swap_total)
-        detail = min(2, extra)
-        paging = extra >= 3
-        charts = h - 5 - detail - paging
+        order = ("mix", "mix", *(("paging",) if s.swap_total else ()), *("chart",) * 4, "activity", *("top",) * 5)
+        take = order[:max(0, extra)]
+        mixes, paging, activity, top = take.count("mix"), "paging" in take, "activity" in take, take.count("top")
+        charts = h - 5 - mixes - paging - activity - top
         swap_h = charts // 2 if s.swap_total else 0
         ram_h = charts - swap_h
         yy = y + 1
         capacity(yy, "RAM", s.mem_used, s.mem_total, "mem")
         plot(yy + 1, ram_h, "mem")
         yy += 1 + ram_h
-        if detail:
-            pair(yy, f"wired {fmt_mem(s.mem_wired)}", f"comp {fmt_mem(s.mem_compressed)}")
+        for row in range(mixes):
+            mix(yy, row)
             yy += 1
-        if detail == 2:
-            app = None
-            if s.mem_wired is not None and s.mem_compressed is not None:
-                app = max(0, s.mem_used - s.mem_wired - s.mem_compressed)
-            pair(yy, f"app ~{fmt_mem(app)}" if app is not None else "app —", f"avail {fmt_mem(s.mem_available)}")
+        if activity:
+            pair(yy, f"compr {fmt_rate_short(s.compress)}", f"decompr {fmt_rate_short(s.decompress)}")
+            if iw >= 44:
+                text = f"file in {fmt_rate_short(s.page_in)}"
+                cv.put(yy, ix + (iw - len(text)) // 2, text, R.DIM)
             yy += 1
         capacity(yy, "Swap", s.swap_used, s.swap_total, "swap")
         if swap_h:
             plot(yy + 1, swap_h, "swap")
+        yy += 1 + swap_h
         if paging:
-            pair(yy + 1 + swap_h, f"in {fmt_rate_short(s.swap_in)}", f"out {fmt_rate_short(s.swap_out)}")
+            pair(yy, f"in {fmt_rate_short(s.swap_in)}", f"out {fmt_rate_short(s.swap_out)}")
+            yy += 1
+        for p in heapq.nlargest(top, (p for p in s.procs if p.rss), key=lambda p: p.rss) if top else ():
+            size = fmt_mem(p.rss)
+            cv.put(yy, ix, clip(sanitize(p.name), iw - len(size) - 1), R.MAIN)
+            cv.put(yy, ix + iw - len(size), size, R.CYAN)
+            yy += 1
         capacity(y + h - 2, "Disk", s.disk_used, s.disk_total, "disk")
         if s.cpu_total is not None:
             R.time_axis(cv, y + h - 1, ix + gutter, iw - gutter, len(s.history["mem"]) - start, s.history["time"])
