@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/aitop-mark.svg" width="200" height="176" alt="aitop split terminal logo: system pulse and provider meters">
+  <img src="assets/aitop-mark.svg" width="216" height="64" alt="AITOP terminal wordmark">
 </p>
 
 <h1 align="center">aitop</h1>
