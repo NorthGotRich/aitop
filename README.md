@@ -101,7 +101,7 @@ All five captures use the application’s real pane renderer with sample reading
 
 Press **`3`** for Agents, then **`H`** to inspect Session Health. Use **←/→** to change sessions, **↑/↓** to scroll, and **`H`** or **Esc** to return.
 
-[agenthealth](https://github.com/NorthGotRich/agenthealth) reads the transcripts and supplies the status and evidence. Cursor transcripts without timestamps cannot appear in the five-minute health window.
+[agenthealth](https://github.com/NorthGotRich/agenthealth) reads the transcripts and supplies the status and evidence. With an edit-aware classifier, the inspector shows whether repeated checks followed distinct fixes, unchanged retries, or repeated fixes. Incomplete transcript evidence is labeled uncertain. Cursor transcripts without timestamps cannot appear in the five-minute health window.
 
 ## Controls and configuration
 

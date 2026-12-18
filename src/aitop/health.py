@@ -66,26 +66,32 @@ def inspector(cv, state, reports):
         title += "  " + models
     cv.put(2, 2, R.sanitize(title), R.CYAN, True, maxw=w - 4)
     cv.put(3, 2, R.sanitize(f"{row.status}{held}  {row.cause}"), R.MAIN, maxw=w - 4)
+    header_y = 4
+    if (loop := getattr(report, "loop", None)) is not None and h >= 7:
+        color = R.AMBER if loop.flagged else R.DIM
+        cv.put(header_y, 2, R.sanitize(f"Loop evidence ({loop.verdict}): {loop.reason}"), color, maxw=w - 4)
+        header_y += 1
     fields = ["Last 5", "Baseline", "Session", "Samples", "Source"]
     n = 5 if w >= 90 else 3 if w >= 63 else 1
     label = min(45, w - 4 - 12 * n)
     cv.put(
-        4,
+        header_y,
         2,
         "Metric".ljust(label) + "".join(s.rjust(12) for s in fields[:n]),
         R.CYAN,
         maxw=w - 4,
     )
     if w >= 122:
-        cv.put(4, label + 65, "Trend", R.CYAN)
+        cv.put(header_y, label + 65, "Trend", R.CYAN)
     lines = sorted(
         report.metrics.items(),
         key=lambda item: (not item[0].startswith("classifier."), not item[1].available),
     )
-    visible = max(1, h - 5)
+    first_row = header_y + 1
+    visible = max(1, h - first_row)
     state.health_offset = max(0, min(state.health_offset, len(lines) - visible))
     for y, (name, m) in enumerate(
-        lines[state.health_offset : state.health_offset + visible], 5
+        lines[state.health_offset : state.health_offset + visible], first_row
     ):
         if w >= 122 and sum(v is not None for v in m.trend) > 1:
             lo = min(v for v in m.trend if v is not None)
