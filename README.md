@@ -14,6 +14,7 @@
   <a href="#platform-support"><img src="https://img.shields.io/badge/Windows-x64_preview-536f91" alt="Windows x64 preview"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.14%2B-3776ab?logo=python&amp;logoColor=white" alt="Python 3.14 or later"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/source-v0.1.0-208574" alt="Source version 0.1.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-59636e" alt="MIT license"></a>
   <a href="#live-plan-limits-opt-in"><img src="https://img.shields.io/badge/provider_access-opt--in-576777" alt="Provider access is opt-in"></a>
   <a href="https://github.com/NorthGotRich/aitop/stargazers"><img src="https://img.shields.io/badge/GitHub-Stars-24292f?logo=github" alt="GitHub stars for aitop"></a>
 </p>
@@ -29,7 +30,8 @@
   <a href="#platform-support">Platform support</a> ·
   <a href="#session-health">Session health</a> ·
   <a href="#live-plan-limits-opt-in">Provider limits</a> ·
-  <a href="#development">Development</a>
+  <a href="#development">Development</a> ·
+  <a href="SECURITY.md">Security</a>
 </p>
 
 ## Quick start
@@ -191,4 +193,7 @@ Cloud agents never read existing CLI logins, keychains or browser cookies (only 
 
 ```
 uv run --locked python -m unittest discover -s tests -v
+uv build --no-sources
 ```
+
+The [CI workflow](https://github.com/NorthGotRich/aitop/actions/workflows/ci.yml) checks a clean install, runs the base test suite, renders an offline snapshot, and builds the package on macOS and Windows. See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.

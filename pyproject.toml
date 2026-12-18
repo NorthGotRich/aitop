@@ -4,6 +4,8 @@ version = "0.1.0"
 description = "Terminal system and AI agent monitor for macOS and Windows"
 readme = "README.md"
 requires-python = ">=3.14"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
     "psutil>=7.1,<8",
     "wcwidth>=0.2",
