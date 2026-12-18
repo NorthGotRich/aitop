@@ -1667,6 +1667,8 @@ class Painter:
             return "partial", R.AMBER
         if u.malformed:
             return "partial data", R.AMBER
+        if u.last_event is None:
+            return "no activity", R.DIM
         return "live", R.GREEN
 
     def token_graph(self, y: int, x: int, w: int, h: int, history, layers=(), start: float | None = None) -> None:
@@ -1739,7 +1741,10 @@ class Painter:
             tag(cv, y, x + w - 4 - cells(label), label, fg=color, bold=True)
         ix, iw, ih = x + 1, w - 2, h - 2
         if u.status == "unavailable" or u.total is None:
-            cv.put(y + 1, ix + 1, clip(u.reason or "waiting for Tokenwatch…", iw - 2), color)
+            cv.put(y + 1, ix + 1, clip(u.reason or "Indexing local journals…", iw - 2), color)
+            return
+        if u.status == "ready" and u.last_event is None:
+            cv.put(y + 1, ix + 1, clip("No recent supported usage found", iw - 2), R.DIM)
             return
         t = u.total
         active = [b for b in BUCKETS if any(u.bucket_history.get(b, ()))]

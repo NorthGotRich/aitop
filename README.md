@@ -55,7 +55,7 @@ uv run --locked aitop --offline
 ### Optional integrations
 
 - **Session Health:** If you already have access to [agenthealth](https://github.com/NorthGotRich/agenthealth), run `uv run --with ../agenthealth aitop --offline` with the two checkouts side by side. The base monitor works without it.
-- **Token burn and pricing (macOS):** aitop reads a trusted local Tokenwatch checkout, at `~/Projects/tokenwatch/tokenwatch.py` by default. Pass `--tokenwatch /absolute/path/to/tokenwatch.py` to point to another local copy. Without it, model-level burn and spend are unavailable.
+- **Local token burn:** aitop reads plain Claude Code, Codex, omp and Antler transcripts without another checkout. It shows spend only when the transcript reports it. Optional Tokenwatch adds local Cursor cache usage, compressed Codex rollouts, pricing tables and longer history. aitop uses a trusted checkout at `~/Projects/tokenwatch/tokenwatch.py` if available; `--tokenwatch /absolute/path/to/tokenwatch.py` selects a different copy.
 - **Provider limits (macOS):** Connect accounts only if you want live provider windows. `--offline` leaves provider polling off.
 
 ## Platform support
@@ -65,7 +65,8 @@ uv run --locked aitop --offline
 | CPU, memory, disk, network, processes | Yes | Yes |
 | Local agent process detection | Yes | Recognized executables and launchers only |
 | Fan RPM, temperatures, Apple GPU / power | Apple hardware when available | Unavailable |
-| Tokenwatch and live plan limits | Opt-in integrations | Unavailable |
+| Local token burn | Built in | Built in for supported plain transcripts |
+| Tokenwatch and live plan limits | Optional integrations | Unavailable |
 
 Try `uv run --locked aitop --once --offline` if you only need a snapshot or your terminal cannot open the interactive dashboard. Windows does not report a Unix load average here.
 

@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .journals import JournalIndexer, window_floor
+from . import local_usage
 
 DEFAULT_TOKENWATCH = Path.home() / "Projects" / "tokenwatch" / "tokenwatch.py"
 MODULE_NAME = "_aitop_tokenwatch"
@@ -342,7 +343,7 @@ class UsageService:
         self.clock = clock
         self.tw = None
         self.indexer: JournalIndexer | None = None
-        self.snapshot = UsageSnapshot("indexing", "loading Tokenwatch")
+        self.snapshot = UsageSnapshot("indexing", "reading local journals")
         self.stop = threading.Event()
         self.thread: threading.Thread | None = None
         self.model = UsageModel()
@@ -371,6 +372,8 @@ class UsageService:
             if self.snapshot.status == "unavailable":
                 return
             self.stop.wait(0.5)
+        if self.tw is local_usage:
+            return
         while not self.stop.is_set():
             try:
                 self.daily, self.history_limits = self.scan_history(self.clock())
@@ -409,11 +412,11 @@ class UsageService:
 
     def setup(self) -> bool:
         tw, reason = load_tokenwatch(self.path)
-        if tw is None:
+        if tw is None and self.path is not None:
             self.snapshot = UsageSnapshot("unavailable", f"Tokenwatch {reason} · --tokenwatch PATH")
             return False
-        self.tw = tw
-        self.indexer = JournalIndexer(tw, journal_roots(tw))
+        self.tw = tw if tw is not None else local_usage
+        self.indexer = JournalIndexer(self.tw, journal_roots(self.tw))
         return True
 
     def _run(self) -> None:
@@ -437,6 +440,9 @@ class UsageService:
 
     def poll_files(self, now: float) -> None:
         tw = self.tw
+        if tw is local_usage:
+            self.stats = {"cache": None}
+            return
         paths = {"cache": tw.cursor_cache_path(), "live": tw.cursor_live_path(), "prices": self.price_path()}
         cur = {k: self._stat(p) for k, p in paths.items()}
         first = not self.stats

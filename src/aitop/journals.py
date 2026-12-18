@@ -100,7 +100,9 @@ class JournalIndexer:
         name = path.rsplit("/", 1)[-1]
         if name == "changes.jsonl":
             return False
-        return name.endswith(".jsonl") or (source == "codex" and name.endswith(".jsonl.zst"))
+        return name.endswith(".jsonl") or (
+            source == "codex" and name.endswith(".jsonl.zst") and hasattr(self.tw, "_parse_codex_file")
+        )
 
     def walk(self) -> list[str]:
         """Candidate journal paths modified inside the window (or already tracked)."""
