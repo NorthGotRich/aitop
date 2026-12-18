@@ -67,6 +67,25 @@ class CpuUsageTest(unittest.TestCase):
         self.assertEqual(cpu_usage(prev, prev, [5.0, 6.0], (1.0, 2.0, 3.0)), ((5.0, 6.0), (1.0, 2.0, 3.0)))
 
 
+class ProcessCadenceTest(unittest.TestCase):
+    def test_fast_system_samples_reuse_process_data_until_due_or_forced(self):
+        from aitop.system import SystemSampler
+
+        times = iter((100.0, 100.25, 100.5, 100.75))
+        scans = iter(([row(10, 1, 1.0)], [row(10, 1, 1.25)], [row(11, 2, 0.0)]))
+        sampler = SystemSampler(clock=lambda: next(times), scan=lambda: next(scans))
+        sampler.sample()
+        intermediate = sampler.sample()
+        due = sampler.sample()
+        forced = sampler.sample(force_processes=True)
+        self.assertEqual(intermediate.t, 100.25)
+        self.assertEqual(intermediate.proc_sampled_at, 100.0)
+        self.assertIsNone(intermediate.procs[0].cpu)
+        self.assertEqual((due.proc_sampled_at, due.procs[0].cpu), (100.5, 50.0))
+        self.assertEqual([p.pid for p in forced.procs], [11])
+        self.assertEqual(forced.proc_sampled_at, 100.75)
+
+
 class MemoryBreakdownTest(unittest.TestCase):
     def test_swap_rate_counts_swap_not_file_pageins_and_matches_activity_monitor(self):
         from unittest import mock
