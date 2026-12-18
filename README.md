@@ -1,22 +1,78 @@
-# aitop
+<p align="center">
+  <img src="assets/aitop-mark.svg" width="216" height="189" alt="aitop monitor with a mint signal trace">
+</p>
 
-A btop-style terminal monitor for macOS that puts system load, local and cloud AI agents, and live token
-burn/spend on one screen.
+<h1 align="center">aitop</h1>
 
-```
+<p align="center">
+  <strong>Your Mac, your agents, and your token budget on one screen.</strong><br>
+  aitop brings btop-style system telemetry together with local agent activity, model-by-model token burn, and provider limits. See what’s busy, what’s stalled, and where your usage is going without switching tools.
+</p>
+
+<p align="center">
+  <a href="#quick-start"><img src="https://img.shields.io/badge/macOS-native-2384b6" alt="Native macOS support"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.14%2B-3776ab?logo=python&amp;logoColor=white" alt="Python 3.14 or later"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/source-v0.1.0-208574" alt="Source version 0.1.0"></a>
+  <a href="#live-plan-limits-opt-in"><img src="https://img.shields.io/badge/provider_access-opt--in-576777" alt="Provider access is opt-in"></a>
+  <a href="https://github.com/NorthGotRich/aitop/stargazers"><img src="https://img.shields.io/badge/GitHub-Stars-24292f?logo=github" alt="GitHub stars for aitop"></a>
+</p>
+
+<p align="center">
+  <a href="assets/aitop-usage.png"><img src="assets/aitop-usage.png" width="920" alt="aitop Usage view with separate Claude, Codex, and Cursor graphs, plan windows, and per-model token totals"></a><br>
+  <sub>The Usage view: recent burn, plan windows, and model-level spend. Sample data and development palette.</sub>
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#what-you-can-see">Views</a> ·
+  <a href="#session-health">Session health</a> ·
+  <a href="#live-plan-limits-opt-in">Provider limits</a> ·
+  <a href="#development">Development</a>
+</p>
+
+## Quick start
+
+Requires macOS, [uv](https://docs.astral.sh/uv/), and Python 3.14. Keep the `agenthealth` checkout beside `aitop`; the lockfile uses it as a local dependency.
+
+```sh
+git clone https://github.com/NorthGotRich/agenthealth.git
+git clone https://github.com/NorthGotRich/aitop.git
+cd aitop
 uv sync --locked
-uv run aitop              # interactive dashboard
-uv run aitop --once       # one plain-text screen (default when not attached to a TTY)
-uv run aitop --offline    # never contact cloud providers or limit endpoints
-uv run aitop --tokenwatch /abs/path/tokenwatch.py
+uv run aitop --offline
 ```
 
-Keep the agenthealth checkout at `../agenthealth` for the local uv dependency. The Agents view (3) shows session health for Claude, Codex, OMP, and Cursor transcripts touched in the last five minutes. Cursor transcripts have no timestamps, so they do not appear in that window. Press **H** to inspect metrics, use ← and → to change sessions, ↑ and ↓ to scroll, and H or Escape to return.
+| To do this | Run |
+| --- | --- |
+| Open the dashboard with your saved settings | `uv run aitop` |
+| Print one plain-text snapshot | `uv run aitop --once` |
+| Keep provider requests off | `uv run aitop --offline` |
+| Use a different local Tokenwatch script | `uv run aitop --tokenwatch /absolute/path/to/tokenwatch.py` |
 
-Requires macOS, Python 3.14 (via `uv`) and, for token burn, a local
-Tokenwatch checkout at `~/Projects/tokenwatch/tokenwatch.py`.
+CPU, memory, and processes work without Tokenwatch. Token burn and pricing use your local Tokenwatch setup (`~/Projects/tokenwatch/tokenwatch.py` by default).
 
-## Panels
+## What you can see
+
+| Key | View | Use it to |
+| --- | --- | --- |
+| `1` | Overview | Compare CPU, GPU, memory, network, disk, and AI activity at a glance. |
+| `2` | Processes | Find expensive processes and see which agent tree they belong to. |
+| `3` | Agents | Inspect local agent trees, metered sessions, optional cloud jobs, and health flags. |
+| `4` | Usage | Compare five-minute burn, per-model cost, and provider reset windows. |
+| `5` / `f` | Fans | Check fan speeds, temperatures, and power where macOS exposes them. |
+
+## Session health
+
+Press **`3`** for Agents, then **`H`** to inspect Session Health. Use **←/→** to change sessions, **↑/↓** to scroll, and **`H`** or **Esc** to return.
+
+[agenthealth](https://github.com/NorthGotRich/agenthealth) reads the transcripts and supplies the status and evidence. Cursor transcripts without timestamps cannot appear in the five-minute health window.
+
+## Controls and configuration
+
+Use **↑/↓** or **`j` / `k`** to select, **Tab** to switch the active list, **`s`** to sort processes, **`/`** to filter, **Esc** to clear, **`?`** for help, and **`q`** to quit.
+
+<details>
+<summary>Panel readings, layout, themes, and refresh rate</summary>
 
 | Panel | Contents |
 |---|---|
@@ -27,20 +83,19 @@ Tokenwatch checkout at `~/Projects/tokenwatch/tokenwatch.py`.
 | limits | Plan windows per provider (5-hour, weekly, billing cycle, monthly quotas): % used, projection to reset, time to reset. Live for connected accounts, otherwise from local logs |
 | ² proc | All readable processes with CPU sparkline, threads, user, RSS and the agent tree each belongs to |
 | ³ agents | Local agent clients and services (self vs tree CPU), cloud jobs, metered sessions active today with 5-minute pace, $/hr, today and last-hour totals |
-| Session health | Recent Claude and Codex sessions, status and cause. Press `H` to inspect or hide the panel under Options › layout |
+| Session health | Recent local sessions, their status, and the reason they were flagged. Hide the panel under Options › layout |
 | ⁵ fans | Every SMC fan: RPM against target and rated range, history, temperatures and power |
-
-Views: `1` overview, `2` processes, `3` agents with a per-agent process tree or session detail, `4` usage (burn, pace & limits, provider/model table), `5` or `f` fans and thermals.
-Keys: `↑↓`/`j k` select, `Tab` switches the overview list, `s` CPU/RSS sort, `/` filter, `Esc` clear, `?` help, `q` quit.
 
 Click the top-right `-` / `+` or press those keys to change the sampling interval: 50 ms steps below 0.5 s, down to 50 ms. Click the number or press `o` to type a value and press Enter. Faster refresh uses more CPU. Sensors sample every second.
 
 Press `m` for the menu, `o` for Options. Options has tabs (general, cpu, layout, agents, accounts); `Tab` or `1`–`5` change tab, `↑↓` select, `←→` change, `Esc` closes. Every change is saved to `~/.config/aitop/config.json` (`$XDG_CONFIG_HOME` honored).
 
-- **Themes:** Preview with `←` / `→` under Options › general. Dark: Default, Nord, Gruvbox, Dracula, Tokyo Night, Catppuccin Mocha, One Dark, Solarized Dark, Everforest, Rosé Pine, Kanagawa, Matrix, GitHub Dark, Graphite, Slate and Monochrome. Light: Paper, Solarized Light, Catppuccin Latte and GitHub Light (always paint their background). Graph symbols: braille, block or tty.
+- **Themes:** Preview with `←` / `→` under Options › general. Dark: Default, Adwaita Dark, Nord, Gruvbox, Dracula, Tokyo Night, Catppuccin Mocha, One Dark, Solarized Dark, Everforest, Rosé Pine, Kanagawa, Matrix, GitHub Dark, Graphite, Slate and Monochrome. Light: Paper, Solarized Light, Catppuccin Latte and GitHub Light (always paint their background). Graph symbols: braille, block or tty.
 - **Layout:** `l` cycles balanced, processes, agents, stacked, lists, telemetry and studio. Every panel can be hidden in Options › layout; the rest reflow. `[` / `]` resize columns, `{` / `}` resize CPU, `0` resets.
 - **Agents:** `p` moves metered sessions above local processes. When the panel is short and unfocused, services, idle sessions and unconfigured cloud sources fold into summary lines; `Tab` focuses it and shows everything.
 - **Usage view:** 5-hour block with end-of-block projection; today / 7-day / 30-day pace, month-to-date and projection with a 30-day spark (Tokenwatch's log cache, read in memory only); plan limits.
+
+</details>
 
 ## Live plan limits (opt-in)
 
