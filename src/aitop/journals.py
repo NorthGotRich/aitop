@@ -92,15 +92,17 @@ class JournalIndexer:
     # ------------------------------------------------------------ discovery
     def source_of(self, path: str) -> str | None:
         for source, root in self.roots:
-            if path.startswith(root.rstrip("/") + "/"):
+            if path.startswith(os.path.join(root, "")):
                 return source
         return None
 
     def wanted(self, path: str, source: str) -> bool:
-        name = path.rsplit("/", 1)[-1]
+        name = os.path.basename(path)
         if name == "changes.jsonl":
             return False
-        return name.endswith(".jsonl") or (source == "codex" and name.endswith(".jsonl.zst"))
+        return name.endswith(".jsonl") or (
+            source == "codex" and name.endswith(".jsonl.zst") and hasattr(self.tw, "_parse_codex_file")
+        )
 
     def walk(self) -> list[str]:
         """Candidate journal paths modified inside the window (or already tracked)."""

@@ -313,6 +313,34 @@ class LoaderTest(unittest.TestCase):
         self.assertIn("--tokenwatch PATH", s.snapshot.reason)
 
 
+class BundledUsageTest(unittest.TestCase):
+    def test_clean_install_indexes_supported_journals_without_network_or_prices(self):
+        now = NOW
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            env = {"CLAUDE_CONFIG_DIR": str(root / "claude"), "CODEX_HOME": str(root / "codex"),
+                   "TOKENWATCH_OMP_HOME": str(root / "omp"), "AITOP_ANTLER_SESSIONS": str(root / "antler")}
+            with mock.patch.dict(os.environ, env), mock.patch(
+                "aitop.usage.DEFAULT_TOKENWATCH", root / "absent.py"
+            ), mock.patch("socket.create_connection", side_effect=AssertionError("unexpected network")):
+                s = UsageService(clock=now.timestamp)
+                self.assertTrue(s.setup())
+                s.indexer.indexing = False
+                s.tick()
+                self.assertIsNone(s.snapshot.last_event)
+                self.assertEqual(s.snapshot.status, "ready")
+                t = now - timedelta(minutes=2)
+                write(root / "claude/projects/work/run.jsonl", [claude_line("a", t, inp=10, out=5)])
+                write(root / "codex/sessions/run.jsonl", codex_lines(t, [(12, 3, 8)]))
+                write(root / "omp/agent/sessions/run.jsonl", omp_lines(t))
+                write(root / "antler/run.jsonl", omp_lines(t))
+                s.indexer.reconcile()
+                s.tick()
+                self.assertEqual(s.snapshot.total.m5.tokens, 405)
+                self.assertIsNone(s.snapshot.total.usd_hr)
+                self.assertEqual({row.source for row in s.snapshot.sessions}, {"claude", "codex", "omp", "antler"})
+
+
 @unittest.skipIf(TW is None, "Tokenwatch unavailable")
 class ServiceTest(unittest.TestCase):
     def setUp(self):

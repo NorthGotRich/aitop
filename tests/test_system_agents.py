@@ -67,6 +67,47 @@ class CpuUsageTest(unittest.TestCase):
         self.assertEqual(cpu_usage(prev, prev, [5.0, 6.0], (1.0, 2.0, 3.0)), ((5.0, 6.0), (1.0, 2.0, 3.0)))
 
 
+class ProcessCadenceTest(unittest.TestCase):
+    def test_fast_system_samples_reuse_process_data_until_due_or_forced(self):
+        from aitop.system import SystemSampler
+
+        times = iter((100.0, 100.25, 100.5, 100.75))
+        scans = iter(([row(10, 1, 1.0)], [row(10, 1, 1.25)], [row(11, 2, 0.0)]))
+        sampler = SystemSampler(clock=lambda: next(times), scan=lambda: next(scans))
+        sampler.sample()
+        intermediate = sampler.sample()
+        due = sampler.sample()
+        forced = sampler.sample(force_processes=True)
+        self.assertEqual(intermediate.t, 100.25)
+        self.assertEqual(intermediate.proc_sampled_at, 100.0)
+        self.assertIsNone(intermediate.procs[0].cpu)
+        self.assertEqual((due.proc_sampled_at, due.procs[0].cpu), (100.5, 50.0))
+        self.assertEqual([p.pid for p in forced.procs], [11])
+        self.assertEqual(forced.proc_sampled_at, 100.75)
+
+
+class MemoryBreakdownTest(unittest.TestCase):
+    def test_swap_rate_counts_swap_not_file_pageins_and_matches_activity_monitor(self):
+        from unittest import mock
+
+        from aitop import system
+
+        stats = [system.VMStatistics64(internal=500, purgeable=20, external=300, compressor=40, pageins=1000,
+                                       swapins=10, swapouts=4, compressions=100, decompressions=50),
+                 system.VMStatistics64(internal=500, purgeable=20, external=300, compressor=40, pageins=3000,
+                                       swapins=12, swapouts=4, compressions=160, decompressions=50)]
+        clock = iter((100.0, 102.0))
+        with mock.patch.object(system, "vm_statistics", side_effect=stats):
+            sampler = system.SystemSampler(clock=lambda: next(clock), scan=lambda: ())
+            first, second = sampler.sample(), sampler.sample()
+        page = system.PAGE
+        self.assertIsNone(first.swap_in)
+        self.assertEqual((second.mem_app, second.mem_cached, second.mem_compressed),
+                         (480 * page, 320 * page, 40 * page))
+        self.assertEqual((second.swap_in, second.swap_out), (page, 0.0))  # 2 swapins over 2 s, not 2000 pageins
+        self.assertEqual((second.page_in, second.compress, second.decompress), (1000 * page, 30 * page, 0.0))
+
+
 class ClassifyTest(unittest.TestCase):
     def test_known_clients(self):
         cases = [

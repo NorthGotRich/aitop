@@ -55,7 +55,7 @@ uv run --locked aitop --offline
 ### Optional integrations
 
 - **Session Health:** If you already have access to [agenthealth](https://github.com/NorthGotRich/agenthealth), run `uv run --with ../agenthealth aitop --offline` with the two checkouts side by side. The base monitor works without it.
-- **Token burn and pricing (macOS):** aitop reads a trusted local Tokenwatch checkout, at `~/Projects/tokenwatch/tokenwatch.py` by default. Pass `--tokenwatch /absolute/path/to/tokenwatch.py` to point to another local copy. Without it, model-level burn and spend are unavailable.
+- **Local token burn:** aitop reads plain Claude Code, Codex, omp and Antler transcripts without another checkout. It shows spend only when the transcript reports it. Optional Tokenwatch adds local Cursor cache usage, compressed Codex rollouts, pricing tables and longer history. aitop uses a trusted checkout at `~/Projects/tokenwatch/tokenwatch.py` if available; `--tokenwatch /absolute/path/to/tokenwatch.py` selects a different copy.
 - **Provider limits (macOS):** Connect accounts only if you want live provider windows. `--offline` leaves provider polling off.
 
 ## Platform support
@@ -65,9 +65,12 @@ uv run --locked aitop --offline
 | CPU, memory, disk, network, processes | Yes | Yes |
 | Local agent process detection | Yes | Recognized executables and launchers only |
 | Fan RPM, temperatures, Apple GPU / power | Apple hardware when available | Unavailable |
-| Tokenwatch and live plan limits | Opt-in integrations | Unavailable |
+| Local token burn | Built in | Built in for supported plain transcripts |
+| Tokenwatch and live plan limits | Optional integrations | Unavailable |
 
 Try `uv run --locked aitop --once --offline` if you only need a snapshot or your terminal cannot open the interactive dashboard. Windows does not report a Unix load average here.
+
+At fast refresh settings, system charts update at the selected rate while the process inventory and local agent process trees are sampled at most twice per second. Press `r` to sample them immediately.
 
 ## Pane gallery
 
@@ -113,7 +116,7 @@ Use **↑/↓** or **`j` / `k`** to select, **Tab** to switch the active list, *
 | Panel | Contents |
 |---|---|
 | ¹ cpu | Total CPU braille graph mirrored with GPU utilization, user/system split, per-core meters and sparklines, performance/efficiency cluster temperatures, system power with adapter and battery rails, battery state, load average, GPU renderer/tiler/VRAM, uptime |
-| Memory | RAM and swap histories with local percentage ranges, pressure status, wired, compressed and available memory, estimated app memory, paging rates and disk capacity |
+| Memory | RAM and swap histories with local percentage ranges, pressure status and free level, Activity Monitor's app, wired, compressed and cached memory (with a composition bar on wide panes), compressor and file paging rates, swap traffic, the largest resident processes as rows allow, and disk capacity |
 | Network & disk | Mirrored download/upload and disk read/write histories on paired log scales. Current rates, recent peaks (in parentheses or next to `·` in narrow panels), and totals for active `en*` links |
 | ⁴ Token burn | Five-minute token pace and hourly cost rate, last hour by minute, and totals for the hour and today. Wider panels compare windows, cache and provider shares |
 | limits | Plan windows per provider (5-hour, weekly, billing cycle, monthly quotas): % used, projection to reset, time to reset. Live for connected accounts, otherwise from local logs |
