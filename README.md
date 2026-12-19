@@ -13,7 +13,7 @@
   <a href="#quick-start"><img src="https://img.shields.io/badge/macOS-native-2384b6" alt="Native macOS support"></a>
   <a href="#platform-support"><img src="https://img.shields.io/badge/Windows-x64_preview-536f91" alt="Windows x64 preview"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.14%2B-3776ab?logo=python&amp;logoColor=white" alt="Python 3.14 or later"></a>
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/source-v0.1.0-208574" alt="Source version 0.1.0"></a>
+  <a href="https://github.com/NorthGotRich/aitop/releases/tag/v0.1.1"><img src="https://img.shields.io/badge/preview-v0.1.1-208574" alt="Preview version 0.1.1"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-59636e" alt="MIT license"></a>
   <a href="#live-plan-limits-opt-in"><img src="https://img.shields.io/badge/provider_access-opt--in-576777" alt="Provider access is opt-in"></a>
   <a href="https://github.com/NorthGotRich/aitop/stargazers"><img src="https://img.shields.io/badge/GitHub-Stars-24292f?logo=github" alt="GitHub stars for aitop"></a>
