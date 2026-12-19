@@ -267,25 +267,26 @@ class Monitor:
         self.usage.close()
         self.sensors.close()
 
-    def tick(self) -> None:
+    def tick(self, *, force_processes: bool = False) -> None:
         sens = self.sensors.latest
         self.sampler.push_gpu(sens.gpu if sens else None)
-        snap = self.sampler.sample()
+        snap = self.sampler.sample(force_processes=force_processes)
         fan = None
         if sens and sens.fans.status == "ok":
             fan = max((r for r in sens.fans.rpms if r is not None), default=None)
         self.fan_hist.push(fan)
         self.cpu_temp_hist.push(sens.temps.cpu_avg if sens else None)
         self.power_hist.push(sens.power if sens else None)
-        self.agents = self.detector.update(snap.procs)
-        hist = {}
-        for a in self.agents:
-            key = (a.pid, a.create)
-            d = self.agent_hist.get(key) or deque(maxlen=120)
-            if a.tree_cpu is not None:
-                d.append(a.tree_cpu)
-            hist[key] = d
-        self.agent_hist = hist
+        if self.sys is None or snap.proc_sampled_at != self.sys.proc_sampled_at:
+            self.agents = self.detector.update(snap.procs)
+            hist = {}
+            for a in self.agents:
+                key = (a.pid, a.create)
+                d = self.agent_hist.get(key) or deque(maxlen=120)
+                if a.tree_cpu is not None:
+                    d.append(a.tree_cpu)
+                hist[key] = d
+            self.agent_hist = hist
         self.sys = snap
         for bucket, burn in (self.usage.snapshot.buckets or {}).items():  # new local usage: limits moved
             seen = burn.today.tokens
@@ -2764,12 +2765,13 @@ def run(stdscr, mon: Monitor) -> None:
     next_tick = time.monotonic()
     while True:
         now = time.monotonic()
-        if state.refresh_now:
+        refresh_now = state.refresh_now
+        if refresh_now:
             state.refresh_now = False
             mon.usage.last_poll = 0.0  # next usage tick re-stats caches and price files
             next_tick = now
         if now >= next_tick:
-            mon.tick()
+            mon.tick(force_processes=refresh_now)
             interval = state.interval_ms / 1000
             next_tick += interval
             if next_tick <= now:  # skip missed ticks instead of bursting

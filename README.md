@@ -70,6 +70,8 @@ uv run --locked aitop --offline
 
 Try `uv run --locked aitop --once --offline` if you only need a snapshot or your terminal cannot open the interactive dashboard. Windows does not report a Unix load average here.
 
+At fast refresh settings, system charts update at the selected rate while the process inventory and local agent process trees are sampled at most twice per second. Press `r` to sample them immediately.
+
 ## Pane gallery
 
 | Key | View | Use it to |

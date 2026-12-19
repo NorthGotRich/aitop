@@ -112,6 +112,7 @@ class SystemSnapshot:
     page_in: float | None = None  # file-backed pageins, bytes/s
     compress: float | None = None  # pages entering the compressor, bytes/s
     decompress: float | None = None  # pages leaving the compressor, bytes/s
+    proc_sampled_at: float | None = None
 
 
 _SYSCTL_BY_NAME = None
@@ -273,10 +274,14 @@ def cpu_usage(prev, cur, last_cores, last_total):
 
 
 class SystemSampler:
-    def __init__(self, clock=time.monotonic, scan=scan_processes):
+    def __init__(self, clock=time.monotonic, scan=scan_processes, process_interval=0.5):
         self.clock = clock
         self.scan = scan
         self.procs = ProcTracker()
+        self.process_interval = process_interval
+        self.proc_sampled_at: float | None = None
+        self.process_rows: tuple[Proc, ...] = ()
+        self.thread_count = 0
         self.last_t: float | None = None
         self.prev_disk: dict = {}
         self.prev_net: dict = {}
@@ -289,7 +294,7 @@ class SystemSampler:
         self.cpu_last: tuple[float, float, float] | None = None
         self.boot = psutil.boot_time()
 
-    def sample(self) -> SystemSnapshot:
+    def sample(self, *, force_processes: bool = False) -> SystemSnapshot:
         now = self.clock()
         elapsed = now - self.last_t if self.last_t is not None else 0.0
         first = self.last_t is None
@@ -327,7 +332,11 @@ class SystemSampler:
         dw = sum(r[1] for r in drates.values()) if drates else None
         rx = sum(r[0] for r in nrates.values()) if nrates else None
         tx = sum(r[1] for r in nrates.values()) if nrates else None
-        procs = self.procs.update(self.scan(), now)
+        if (force_processes or self.proc_sampled_at is None
+                or now - self.proc_sampled_at >= self.process_interval):
+            self.process_rows = tuple(self.procs.update(self.scan(), now))
+            self.thread_count = sum(p.threads or 0 for p in self.process_rows)
+            self.proc_sampled_at = now
         used = vm.total - vm.available
         level = sysctl_int("kern.memorystatus_vm_pressure_level")
         pressure = {1: "normal", 2: "warning", 4: "critical"}.get(level)
@@ -365,7 +374,8 @@ class SystemSampler:
             battery=battery, disk_used=disk_used, disk_total=disk_total,
             disk_read=dr, disk_write=dw, net_rx=rx, net_tx=tx, net_ifaces=tuple(sorted(net_now)),
             net_rx_total=sum(v[0] for v in net_now.values()), net_tx_total=sum(v[1] for v in net_now.values()),
-            procs=tuple(procs), proc_count=len(procs), thread_count=sum(p.threads or 0 for p in procs),
+            procs=self.process_rows, proc_count=len(self.process_rows), thread_count=self.thread_count,
+            proc_sampled_at=self.proc_sampled_at,
             boot=self.boot, history=history,
         )
 
